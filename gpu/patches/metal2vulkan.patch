@@ -31,11 +31,25 @@ index 7425666788532998c67a50129adf63e250d3d623..c287f94a1d5bbadfa23bb9c7487e2313
              );
              device.cmd_pipeline_barrier2(
                  command,
+diff --git a/crates/metal2vulkan-runtime/src/complete.rs b/crates/metal2vulkan-runtime/src/complete.rs
+index 638cbd9eeb0cd19b3c9f8e8156009d7247fe6a54..b59e0baf58173a9a7c21df85ee0b5e31e2605747 100644
+--- a/crates/metal2vulkan-runtime/src/complete.rs
++++ b/crates/metal2vulkan-runtime/src/complete.rs
+@@ -863,7 +863,8 @@ pub(crate) fn run(core: Arc<Core>) {
+                 retire.iter().map(|retiree| retiree.stamps(&core)).collect();
+             let stamped = times::host_time();
+             let mut calibrated = stamped;
+-            if stamps.iter().any(Option::is_some)
++            if core.calibrated.is_some()
++                && stamps.iter().any(Option::is_some)
+                 && calibration.is_none_or(|last| {
+                     stamped.saturating_sub(last.host()) >= times::CALIBRATION_PERIOD
+                 })
 diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
-index cc3ef217f452a6231bc22eb9ac84eece2722c4b7..014e263d9f3c25a19caacaabd90e3f8f1fe4353c 100644
+index cc3ef217f452a6231bc22eb9ac84eece2722c4b7..3ecbe86ef1fad3a8853ab159ace5f80db73d86b9 100644
 --- a/crates/metal2vulkan-runtime/src/device.rs
 +++ b/crates/metal2vulkan-runtime/src/device.rs
-@@ -266,6 +266,9 @@ pub(crate) struct Core {
+@@ -266,11 +266,14 @@ pub(crate) struct Core {
      /// requirements allow.
      pub(crate) device_local: u32,
      unified_memory: bool,
@@ -45,7 +59,26 @@ index cc3ef217f452a6231bc22eb9ac84eece2722c4b7..014e263d9f3c25a19caacaabd90e3f8f
      pub(crate) counters: Counters,
      /// What the device's timestamps count.
      pub(crate) ticks: Ticks,
-@@ -941,6 +944,9 @@ impl Device {
+-    /// `VK_EXT_calibrated_timestamps`, the floor's: the GPU's clock read with the host's.
+-    pub(crate) calibrated: ash::ext::calibrated_timestamps::Device,
++    /// The GPU clock read with the host clock, if the calibration extension was enabled.
++    pub(crate) calibrated: Option<ash::ext::calibrated_timestamps::Device>,
+     /// Device creation enabled the attachment feedback loop (`floor::Capabilities::feedback_loop`):
+     /// a draw reads an attachment of its pass with the image in the feedback layout, through a
+     /// pipeline of a state whose functions can read a texture, which takes the loop's colour flag
+@@ -860,7 +863,10 @@ impl Device {
+             properties.properties.limits.timestamp_period,
+             families[family as usize].timestamp_valid_bits,
+         );
+-        let calibrated = ash::ext::calibrated_timestamps::Device::new(vk_instance, &device);
++        let calibrated = capabilities
++            .extensions
++            .contains(&ash::ext::calibrated_timestamps::NAME)
++            .then(|| ash::ext::calibrated_timestamps::Device::new(vk_instance, &device));
+         // SAFETY: the device was made from `raw` with `capabilities.extensions`.
+         let imports = unsafe {
+             Imports::new(
+@@ -941,6 +947,9 @@ impl Device {
              arena_budget: crate::arena::budget(&capabilities.memory, max_block_len),
              max_framebuffer: [limits.max_framebuffer_width, limits.max_framebuffer_height],
          };
@@ -55,7 +88,7 @@ index cc3ef217f452a6231bc22eb9ac84eece2722c4b7..014e263d9f3c25a19caacaabd90e3f8f
          let resolve_modes = ResolveModes {
              depth: vulkan12.supported_depth_resolve_modes,
              stencil: vulkan12.supported_stencil_resolve_modes,
-@@ -978,6 +984,7 @@ impl Device {
+@@ -978,6 +987,7 @@ impl Device {
              coherence: crate::coherence::Coherence::of(&capabilities.memory, memory_types, atom),
              device_local,
              unified_memory,
@@ -63,7 +96,7 @@ index cc3ef217f452a6231bc22eb9ac84eece2722c4b7..014e263d9f3c25a19caacaabd90e3f8f
              counters,
              ticks,
              calibrated,
-@@ -2031,6 +2038,14 @@ impl Core {
+@@ -2031,6 +2041,14 @@ impl Core {
          self.unified_memory
      }
  
@@ -339,6 +372,77 @@ index 066945f6a9e8d94b8bf63a2e3608f190c9acba74..b2b179eaa2bcff018fbca5111c4e7eb9
          }
          if let Some(zeros) = zeros.filter(|_| !copies.is_empty()) {
              device.cmd_copy_buffer(command, zeros, buffer, &copies);
+diff --git a/crates/metal2vulkan-runtime/src/floor.rs b/crates/metal2vulkan-runtime/src/floor.rs
+index ce0d17137ac7e72d8f23b924c25fda476ecf8b31..a6aea6b50b39713dca259937502254cca11dd339 100644
+--- a/crates/metal2vulkan-runtime/src/floor.rs
++++ b/crates/metal2vulkan-runtime/src/floor.rs
+@@ -1266,7 +1266,15 @@ pub(crate) unsafe fn check(
+     physical: vk::PhysicalDevice,
+ ) -> Result<Capabilities, BelowFloor> {
+     // SAFETY: the caller's contract.
+-    decide(&unsafe { query(entry, instance, physical) })
++    let device = unsafe { query(entry, instance, physical) };
++    // Explicit Android-only compatibility mode. Never pretend that a clock is calibrated.
++    if cfg!(target_os = "android")
++        && std::env::var("M2V_ALLOW_UNCALIBRATED_GPU").as_deref() == Ok("1")
++    {
++        decide_with_calibration_policy(&device, true)
++    } else {
++        decide(&device)
++    }
+ }
+ 
+ /// Reads what [`decide`] needs. A device below Vulkan 1.3 gets its version read alone.
+@@ -1472,13 +1480,30 @@ unsafe fn query(
+ 
+ /// Decides from what [`query`] read.
+ pub(crate) fn decide(device: &Queried) -> Result<Capabilities, BelowFloor> {
++    decide_with_calibration_policy(device, false)
++}
++
++/// When explicitly requested, permit an otherwise compatible GPU without host-clock calibration.
++/// Timestamp queries still work; absolute GPU times are unavailable in that mode.
++pub(crate) fn decide_with_calibration_policy(
++    device: &Queried,
++    allow_uncalibrated: bool,
++) -> Result<Capabilities, BelowFloor> {
+     if device.version < VERSION {
+         return Err(BelowFloor {
+             missing: vec![Missing::Version(device.version)],
+         });
+     }
+     let mut missing = Vec::new();
++    let calibrated = device
++        .extensions
++        .iter()
++        .any(|name| name.as_c_str() == ash::ext::calibrated_timestamps::NAME)
++        && TIME_DOMAINS.iter().all(|domain| device.time_domains.contains(domain));
+     for &extension in DEVICE_EXTENSIONS {
++        if allow_uncalibrated && extension == ash::ext::calibrated_timestamps::NAME {
++            continue;
++        }
+         if !device
+             .extensions
+             .iter()
+@@ -1534,7 +1559,7 @@ pub(crate) fn decide(device: &Queried) -> Result<Capabilities, BelowFloor> {
+         missing.extend(lacking);
+     }
+     for domain in TIME_DOMAINS {
+-        if !device.time_domains.contains(&domain) {
++        if !allow_uncalibrated && !device.time_domains.contains(&domain) {
+             missing.push(Missing::TimeDomain(time_domain_name(domain)));
+         }
+     }
+@@ -1624,6 +1649,9 @@ pub(crate) fn decide(device: &Queried) -> Result<Capabilities, BelowFloor> {
+         features,
+         extensions: DEVICE_EXTENSIONS
+             .iter()
++            .filter(|&&extension| {
++                extension != ash::ext::calibrated_timestamps::NAME || calibrated
++            })
+             .chain(
+                 OPTIONAL_EXTENSIONS
+                     .iter()
 diff --git a/crates/metal2vulkan-runtime/src/lib.rs b/crates/metal2vulkan-runtime/src/lib.rs
 index e9d61d2ac604e26ceab20e83f8e39c050ff4c751..cc2e03c2d1bd84b81f4189fa952cc326f228bd33 100644
 --- a/crates/metal2vulkan-runtime/src/lib.rs
@@ -452,6 +556,42 @@ index 66108619bb8535f99482214ce4087aab59bd03ca..4e6038dd23655a1837c1c361910655fb
          })
      }
  
+diff --git a/crates/metal2vulkan-runtime/src/tests/floor.rs b/crates/metal2vulkan-runtime/src/tests/floor.rs
+index 945e7bf920e5e959858539e5310fac73acf213fc..732d446f17b42a77f50510e55b98237abd3409c5 100644
+--- a/crates/metal2vulkan-runtime/src/tests/floor.rs
++++ b/crates/metal2vulkan-runtime/src/tests/floor.rs
+@@ -914,6 +914,31 @@ fn each_low_limit_is_named() {
+     }
+ }
+ 
++#[test]
++fn explicit_uncalibrated_mode_does_not_enable_unsupported_extensions() {
++    use crate::floor::decide_with_calibration_policy;
++    let extension = ash::ext::calibrated_timestamps::NAME;
++    let mut device = at_the_floor();
++    assert!(decide_with_calibration_policy(&device, true)
++        .expect("calibrated GPU")
++        .extensions.contains(&extension));
++    device.time_domains.clear();
++    assert!(decide(&device).is_err());
++    assert!(!decide_with_calibration_policy(&device, true)
++        .expect("missing domains only")
++        .extensions.contains(&extension));
++    device.extensions.retain(|name| name.as_c_str() != extension);
++    assert!(decide(&device).is_err());
++    assert!(!decide_with_calibration_policy(&device, true)
++        .expect("missing calibration only")
++        .extensions.contains(&extension));
++    device.features.core.shader_int64 = vk::FALSE;
++    let Err(below) = decide_with_calibration_policy(&device, true) else {
++        panic!("must not accept a missing shader feature");
++    };
++    assert!(below.missing.contains(&feature("VkPhysicalDeviceFeatures", "shaderInt64")));
++}
++
+ #[test]
+ fn each_missing_extension_is_named() {
+     for &extension in DEVICE_EXTENSIONS {
 diff --git a/crates/metal2vulkan-runtime/src/tests/memory.rs b/crates/metal2vulkan-runtime/src/tests/memory.rs
 index d6945d81aca42b5bf05a4bca3d55ba9625e6efe9..463562a6ee7c7cd1eac198593ee87201d3203667 100644
 --- a/crates/metal2vulkan-runtime/src/tests/memory.rs
@@ -490,3 +630,24 @@ index d6945d81aca42b5bf05a4bca3d55ba9625e6efe9..463562a6ee7c7cd1eac198593ee87201
  #[test]
  fn a_zero_fill_fills_whole_words_and_copies_the_bytes_outside_them() {
      let fill = |fill: Option<(u64, u64)>, copies: &[(u64, u64)]| Plan {
+diff --git a/crates/metal2vulkan-runtime/src/times.rs b/crates/metal2vulkan-runtime/src/times.rs
+index b2841d6d4ac3aaa08d4a1d5b0697ab89fc1b9d88..0dd934308c1bef277dacf456f4bff1ba8462de2d 100644
+--- a/crates/metal2vulkan-runtime/src/times.rs
++++ b/crates/metal2vulkan-runtime/src/times.rs
+@@ -180,6 +180,7 @@ pub(crate) struct Calibration {
+ impl Calibration {
+     /// Reads the two clocks in one call, or None where the call fails.
+     pub(crate) fn read(core: &Core) -> Option<Calibration> {
++        let calibrated = core.calibrated.as_ref()?;
+         let infos = [
+             vk::CalibratedTimestampInfoKHR::default().time_domain(vk::TimeDomainKHR::DEVICE),
+             vk::CalibratedTimestampInfoKHR::default().time_domain(HOST_DOMAIN),
+@@ -187,7 +188,7 @@ impl Calibration {
+         // The call's own time, counted with it (`Metrics::calibrations`): two clock reads.
+         let began = host_time();
+         // SAFETY: the device enables the extension (the floor's), and calibrates both domains.
+-        let read = unsafe { core.calibrated.get_calibrated_timestamps(&infos) };
++        let read = unsafe { calibrated.get_calibrated_timestamps(&infos) };
+         core.counters.calibrated(host_time().saturating_sub(began));
+         let (values, _) = read.ok()?;
+         let host = host_nanos(values[1])?;
