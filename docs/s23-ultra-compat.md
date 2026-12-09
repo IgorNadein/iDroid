@@ -49,8 +49,10 @@ The isolated upstream host locktest ran on the S23 Ultra through ADB:
 and all 3 lockers recovered after owner death.
 
 Rust nightly-2026-11-03 and its aarch64-linux-android target are installed on
-Kali. GPU runtime regression tests have been started; results are not yet
-verified. Do not tag a release based on this baseline.
+Kali. All 41 GPU runtime floor tests passed (including the new compatibility
+regression test). The Android GPU host build is underway; hardware rendering
+and application integration are not yet verified. Do not tag a release based
+on this baseline.
 
 Upstream iDroid does not currently declare a repository-wide license.
 The modified GPU dependency metal2vulkan is dual-licensed under GPL-2.0-or-later
