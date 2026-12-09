@@ -183,6 +183,42 @@ index 187d13418ff4a71723487ce16353c579dc13114b..0a9482c1ba6adcf4e87af5465536dffc
 +
  #[cfg(test)]
  mod tests;
+diff --git a/crates/reims-vgpu-c/tests/c/harness.c b/crates/reims-vgpu-c/tests/c/harness.c
+index 333e3a66324fe2a29ef918c176ee77a81342bbd6..78fe51abd61a4442dac81a38cbbbc6dd17fe7404 100644
+--- a/crates/reims-vgpu-c/tests/c/harness.c
++++ b/crates/reims-vgpu-c/tests/c/harness.c
+@@ -465,3 +465,15 @@ typedef int RamFile;
+ static void *ram_map(uint64_t length, RamFile *file) {
+-    char path[] = "/tmp/rvg-harness-ram.XXXXXX";
++    const char *tmp = getenv("TMPDIR");
++    if (!tmp || !*tmp) {
++#if defined(__ANDROID__)
++        tmp = "/data/local/tmp";
++#else
++        tmp = "/tmp";
++#endif
++    }
++    char path[4096];
++    int n = snprintf(path, sizeof path, "%s/rvg-harness-ram.XXXXXX", tmp);
++    if (n < 0 || (size_t)n >= sizeof path) {
++        return NULL;
++    }
+     *file = mkstemp(path);
+@@ -472,2 +484,4 @@ static void *ram_map(uint64_t length, RamFile *file) {
+     if (ftruncate(*file, (off_t)length) != 0) {
++        close(*file);
++        *file = NO_FILE;
+         return NULL;
+@@ -475,3 +489,8 @@ static void *ram_map(uint64_t length, RamFile *file) {
+     void *shared = mmap(NULL, length, PROT_READ | PROT_WRITE, MAP_SHARED, *file, 0);
+-    return shared == MAP_FAILED ? NULL : shared;
++    if (shared == MAP_FAILED) {
++        close(*file);
++        *file = NO_FILE;
++        return NULL;
++    }
++    return shared;
+ }
 diff --git a/crates/reims-vgpu-graphics/src/device.rs b/crates/reims-vgpu-graphics/src/device.rs
 index 2e281806bfd5cf5c71fa19c1082ebda99a99638b..7f1397d42cd376dcf5a3d50d751f3431db6b1f80 100644
 --- a/crates/reims-vgpu-graphics/src/device.rs

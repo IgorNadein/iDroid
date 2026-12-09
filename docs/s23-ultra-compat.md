@@ -36,8 +36,10 @@ tested separately; the app cannot read Termux's private library directory.
 ## Guest stability
 
 The guest iconservicesagent repeatedly faults with SIGSEGV at PC 0x1c204d824.
-The log also reports index update/rename failures. Root cause is not yet
-established; do not disable the core daemon to hide the failure. Android
+The log also reports index update/rename failures. The unslid shared-cache image at the fault PC is IconServices.framework.
+The instruction is a 64-bit load from x20 + x8 * 8 after a hash modulo
+operation, suggesting an invalid index-table extent or metadata. Root cause
+is not yet established; do not disable the core daemon to hide the failure. Android
 process exit history did not report an ANR or crash in the last four entries.
 
 ## Build and tests
@@ -50,8 +52,14 @@ and all 3 lockers recovered after owner death.
 
 Rust nightly-2026-11-03 and its aarch64-linux-android target are installed on
 Kali. All 41 GPU runtime floor tests passed (including the new compatibility
-regression test). The Android GPU host build is underway; hardware rendering
-and application integration are not yet verified. Do not tag a release based
+regression test). The Android GPU host and shader helper also build successfully using NDK r27b.
+The full rebuilt host starts on Turnip on the phone with the opt-in flag;
+strict mode still refuses calibration. Shared surface RAM was reported as
+"in place, cached" with 1024 MiB. The upstream C API harness initially failed
+because /tmp does not exist on Android. After a TMPDIR-aware fix and descriptor
+cleanup, the harness reports "harness: ok" (exit 0). This verifies host and C API
+initialization, not guest rendering or application integration.
+Use gpu/tests/turnip-probe.sh to reproduce the standalone checks. Do not tag a release based
 on this baseline.
 
 Upstream iDroid does not currently declare a repository-wide license.
