@@ -1246,7 +1246,7 @@ index fbb9df4f159d37a9514e3e35edf9d87b59b7294c..8b194a8c2daf9e6ae294df662df09865
  pub mod os;
  pub mod pacing;
 diff --git a/crates/reims-vgpu-vulkan/src/os.rs b/crates/reims-vgpu-vulkan/src/os.rs
-index 2377a576dae11010a55e3ada9306aa79acab8304..0a1bad855d5019f66f1d543b08b72c6bad45e5cb 100644
+index 2377a576dae11010a55e3ada9306aa79acab8304..7c4faa1a88d1b8ba0c00934b0237645d7f9636d4 100644
 --- a/crates/reims-vgpu-vulkan/src/os.rs
 +++ b/crates/reims-vgpu-vulkan/src/os.rs
 @@ -25,11 +25,11 @@ pub(crate) mod compile_helper;
@@ -1332,6 +1332,22 @@ index 2377a576dae11010a55e3ada9306aa79acab8304..0a1bad855d5019f66f1d543b08b72c6b
  
  /// The rt platform's instance with `extensions`: on macOS with the Vulkan driver the platform
  /// runs there, Mesa's KosmicKrisp, which the process loads (`os/macos/rt_driver.rs`); elsewhere
+@@ -128,5 +130,15 @@ pub(crate) use macos::rt_instance;
+ pub(crate) fn rt_instance(
+     extensions: &[&std::ffi::CStr],
+ ) -> Result<metal2vulkan_runtime::Instance, metal2vulkan_runtime::Error> {
++    #[cfg(target_os = "android")]
++    if let Some(loader) = std::env::var_os("IDROID_VULKAN_LOADER") {
++        // The Android host supplies an absolute path to its packaged loader.
++        // SAFETY: this is a trusted loader from the app's native library directory.
++        return unsafe {
++            metal2vulkan_runtime::Instance::with_drivers(
++                Some(std::path::Path::new(&loader)), extensions, &[],
++            )
++        };
++    }
+     metal2vulkan_runtime::Instance::new(extensions)
+ }
 diff --git a/crates/reims-vgpu-vulkan/src/os/compile_helper.rs b/crates/reims-vgpu-vulkan/src/os/compile_helper.rs
 index 2e76789e6aa4cf6e939d72f4c8f5654df3e6125b..fdfa4b2cff304dccfbcfe3bb222a89c7f659c168 100644
 --- a/crates/reims-vgpu-vulkan/src/os/compile_helper.rs

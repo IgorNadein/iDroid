@@ -42,6 +42,17 @@ if [ -f build/gpu/host/bin/gpu-host ] && [ -d build/gpu/bundle/reims-graphics.bu
 else
   echo "build-apk.sh: no build/gpu: the app will draw on the CPU"
 fi
+# Optional application-local Vulkan loader and Turnip ICD. Supply only trusted,
+# staged Android arm64 binaries (scripts/stage-turnip.py); never fetch drivers at runtime.
+if [ -n "${IDROID_TURNIP_LIBS:-}" ]; then
+  test -f "$O/lib/arm64-v8a/libgpuhost.so" || {
+    echo "Turnip requires the complete GPU build (including the guest bundle)" >&2; exit 1;
+  }
+  test -f "$IDROID_TURNIP_LIBS/libidroid_vulkan_loader.so"
+  test -f "$IDROID_TURNIP_LIBS/libidroid_turnip_vulkan_freedreno.so"
+  cp "$IDROID_TURNIP_LIBS"/libidroid_vulkan_loader.so "$IDROID_TURNIP_LIBS"/libidroid_turnip_*.so "$O/lib/arm64-v8a/"
+  (cd "$O" && zip -q base.apk lib/arm64-v8a/libidroid_vulkan_loader.so lib/arm64-v8a/libidroid_turnip_*.so)
+fi
 # The firmware's preparation on the device (tools/fwprep, Go with cgo for LZFSE): what the
 # app's first-run guide runs after the download (app/src/.../FirmwareInstall.java).
 if command -v go >/dev/null; then

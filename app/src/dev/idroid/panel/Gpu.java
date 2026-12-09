@@ -44,77 +44,121 @@ final class Gpu {
         String libs = c.getApplicationInfo().nativeLibraryDir;
         File host = new File(libs, "libgpuhost.so");
         if (!host.exists() || new File(home, "no-gpu").exists()) return Collections.emptyList();
-        File dir = new File(home, "gpu"), log = new File(home, "gpu-host.log");
-        new File(dir, "tmp").mkdirs();
         try {
             installBundle(c, new File(home, "root/System/Library/Extensions/reims-graphics.bundle"));
-            log.delete();
-            // The frames go to this app's window through the relay the package carries for a
-            // host of another user (the development boot's): for this one it only connects.
-            // For debugging, a file gpu-host.args beside the root, one argument a line: the
-            // host's options in place of -v (--trace: a line for each command buffer).
             List<String> cmd = new ArrayList<>();
             cmd.add(host.getPath());
             List<String> flags = Kernel.lines(new File(home, "gpu-host.args"));
             if (flags.isEmpty()) cmd.add("-v"); else cmd.addAll(flags);
             Collections.addAll(cmd, "--display", libs + "/libidroidrelay.so", SOCKET);
-            ProcessBuilder b = new ProcessBuilder(cmd)
-                    .directory(dir)
-                    .redirectErrorStream(true)
-                    .redirectOutput(log);
-            // The library keeps its caches (compiled pipelines) under HOME.
-            b.environment().put("HOME", dir.getPath());
-            b.environment().put("TMPDIR", new File(dir, "tmp").getPath());
-            Process p = b.start();
-            // It listens once it has its device: a moment where there is one.
-            for (int i = 0; i < 150 && p.isAlive(); i++) {
-                if (says(log, "listening on")) {
-                    Log.i(TAG, "the GPU's host is up");
-                    return options(c);
-                }
-                Thread.sleep(100);
-            }
-            p.destroy();
-            Log.w(TAG, "the GPU's host did not start (files/gpu-host.log): drawing on the CPU");
-        } catch (IOException | InterruptedException e) {
+            if (startHost(c, home, cmd, "gpu-host") != null) return options(c);
+        } catch (IOException e) {
             Log.w(TAG, "no GPU's host: drawing on the CPU", e);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
         }
+        Log.w(TAG, "the GPU's host did not start: drawing on the CPU");
         return Collections.emptyList();
     }
 
     enum Probe { YES, NO_HOST, REFUSED }
 
-    /**
-     * Can this device's GPU draw for iOS? The host is started as a boot starts it (without
-     * the display, on a socket of its own) and asked nothing: it listens once the library
-     * has taken the device. A few seconds; not on the main thread.
-     */
+    /** Use exactly the same backend selection as the actual boot. */
     static Probe probe(Context c) {
         File host = new File(c.getApplicationInfo().nativeLibraryDir, "libgpuhost.so");
         if (!host.exists()) return Probe.NO_HOST;
-        File dir = new File(Kernel.home(c), "gpu"), log = new File(Kernel.home(c), "gpu-probe.log");
-        new File(dir, "tmp").mkdirs();
-        log.delete();
         Process p = null;
         try {
-            ProcessBuilder b = new ProcessBuilder(host.getPath(), "-v", SOCKET + "-probe")
-                    .directory(dir)
-                    .redirectErrorStream(true)
-                    .redirectOutput(log);
-            b.environment().put("HOME", dir.getPath());
-            b.environment().put("TMPDIR", new File(dir, "tmp").getPath());
-            p = b.start();
-            for (int i = 0; i < 150 && p.isAlive(); i++) {
-                if (says(log, "listening on")) return Probe.YES;
-                Thread.sleep(100);
-            }
-            Log.w(TAG, "the GPU's host did not start (files/gpu-probe.log)");
-            return says(log, "listening on") ? Probe.YES : Probe.REFUSED;
-        } catch (IOException | InterruptedException e) {
-            Log.w(TAG, "the GPU's host did not start", e);
+            p = startHost(c, Kernel.home(c),
+                    java.util.Arrays.asList(host.getPath(), "-v", SOCKET + "-probe"), "gpu-probe");
+            return p != null ? Probe.YES : Probe.REFUSED;
+        } catch (IOException e) {
+            Log.w(TAG, "the GPU's probe did not start", e);
+            return Probe.REFUSED;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
             return Probe.REFUSED;
         } finally {
             if (p != null) p.destroy();
+        }
+    }
+
+    /**
+     * Prefer the Android system Vulkan driver. If it refuses, try the optional app-local
+     * Turnip package with uncalibrated GPU timing enabled. Keep the two caches separate.
+     * A file no-turnip disables the experimental backend; no-gpu still disables GPU boot.
+     */
+    private static Process startHost(Context c, File home, List<String> cmd, String logName)
+            throws IOException, InterruptedException {
+        File libs = new File(c.getApplicationInfo().nativeLibraryDir);
+        File loader = new File(libs, "libidroid_vulkan_loader.so");
+        File driver = new File(libs, "libidroid_turnip_vulkan_freedreno.so");
+        File log = new File(home, logName + ".log");
+        Process p = attempt(cmd, new File(home, "gpu"), log, null, null);
+        if (p != null) {
+            Log.i(TAG, "GPU backend: system Vulkan");
+            return p;
+        }
+        if (!loader.isFile() || !driver.isFile() || new File(home, "no-turnip").exists()) return null;
+
+        File old = new File(home, logName + "-system.log");
+        if (log.exists() && !log.renameTo(old)) {
+            Log.w(TAG, "cannot preserve system Vulkan log; skipping Turnip");
+            return null;
+        }
+        File dir = new File(home, "gpu-turnip");
+        if (!dir.isDirectory() && !dir.mkdirs()) throw new IOException("cannot create " + dir);
+        File manifest = new File(dir, "icd.json");
+        // The driver path is fixed to a native library shipped in this APK, not user input.
+        String json = "{\"file_format_version\":\"1.0.0\",\"ICD\":{\"library_path\":"
+                + org.json.JSONObject.quote(driver.getAbsolutePath())
+                + ",\"api_version\":\"1.4.0\"}}";
+        try (FileOutputStream out = new FileOutputStream(manifest)) {
+            out.write(json.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        }
+        p = attempt(cmd, dir, log, loader, manifest);
+        if (p != null) Log.i(TAG, "GPU backend: app-local Mesa Turnip (uncalibrated GPU times)");
+        return p;
+    }
+
+    private static Process attempt(List<String> cmd, File dir, File log, File loader, File manifest)
+            throws IOException, InterruptedException {
+        File tmp = new File(dir, "tmp");
+        if (!tmp.isDirectory() && !tmp.mkdirs()) throw new IOException("cannot create " + tmp);
+        ProcessBuilder b = new ProcessBuilder(cmd).directory(dir)
+                .redirectErrorStream(true).redirectOutput(log);
+        java.util.Map<String, String> env = b.environment();
+        env.put("HOME", dir.getPath());
+        env.put("TMPDIR", tmp.getPath());
+        env.remove("IDROID_VULKAN_LOADER");
+        env.remove("VK_DRIVER_FILES");
+        env.remove("VK_ICD_FILENAMES");
+        env.remove("M2V_ALLOW_UNCALIBRATED_GPU");
+        if (loader != null) {
+            env.put("IDROID_VULKAN_LOADER", loader.getAbsolutePath());
+            env.put("VK_DRIVER_FILES", manifest.getAbsolutePath());
+            env.put("M2V_ALLOW_UNCALIBRATED_GPU", "1");
+        }
+        Process p = b.start();
+        boolean ready = false;
+        try {
+            for (int i = 0; i < 150 && p.isAlive(); i++) {
+                if (says(log, "listening on")) {
+                    ready = true;
+                    return p;
+                }
+                Thread.sleep(100);
+            }
+            return null;
+        } finally {
+            if (!ready) {
+                p.destroy();
+                if (!p.waitFor(2, java.util.concurrent.TimeUnit.SECONDS)) {
+                    p.destroyForcibly();
+                    if (!p.waitFor(2, java.util.concurrent.TimeUnit.SECONDS))
+                        throw new IOException("GPU host did not stop");
+                }
+            }
         }
     }
 

@@ -1,6 +1,6 @@
 # Samsung Galaxy S23 Ultra compatibility
 
-Status: experimental, not ready for deployment.
+Status: experimental. GPU host, application sandbox and guest Metal clear/readback verified; full iOS UI boot and stability are not yet verified.
 
 Baseline measured on SM-S918B (Android 17/API 37, Linux 5.15.197, Adreno 740).
 The installed Android package is dev.idroid.panel 0.1. No device settings,
@@ -28,10 +28,8 @@ unavailable. All other feature and limit checks remain unchanged. The strict
 mode remains the default. The patch also adds a regression test for these rules.
 
 Do not remove the other GPU floor requirements or fake Vulkan feature bits.
-Before app integration, verify the host starts with the patched library,
-render/read back real pixels with the GPU tests, and validate completion and
-timing semantics. A rootless, app-local Turnip loader must be integrated and
-tested separately; the app cannot read Termux's private library directory.
+Host startup and real pixel readback have now passed; broader draw, compute,
+completion and timing semantics remain to be tested. An app-local Turnip loader is now integrated, tested independently of Termux (see below).
 
 ## Guest stability
 
@@ -65,3 +63,54 @@ on this baseline.
 Upstream iDroid does not currently declare a repository-wide license.
 The modified GPU dependency metal2vulkan is dual-licensed under GPL-2.0-or-later
 or LGPL-3.0-or-later. No firmware, binaries or private device logs are committed.
+
+
+## Application-local driver
+
+The optional driver is supplied at build time, not downloaded or loaded from
+Termux at run time. The staged libraries use private names and the executable
+loads the generic Vulkan loader by absolute path in the APK native library
+directory. The app writes its ICD manifest under its own files directory.
+System Vulkan is tried first. If it refuses, the optional Turnip driver is
+tried with the uncalibrated mode; if both refuse, boot uses CPU rendering.
+The two backends have separate caches and logs. A file named no-turnip under
+files disables the experimental driver; no-gpu still disables GPU boot.
+
+Local build (trusted ARM64 Android/Bionic driver and loader dependency closure,
+including libvulkan.so.1 and libvulkan_freedreno.so):
+
+    python3 scripts/stage-turnip.py /path/to/driver-libs build/turnip
+    IDROID_TURNIP_LIBS="$PWD/build/turnip" scripts/build-apk.sh
+
+This requires patchelf and readelf. The test driver was Mesa Turnip 26.0.6
+from the phone's Termux installation (21 libraries); it is not redistributed
+in this repository. A production driver build and its license notices/source
+obligations need to be handled before distribution.
+
+A separately signed debug probe APK, dev.idroid.gpuprobe, was installed on the
+S23 Ultra. A real Android Activity using Gpu.probe returned YES after the
+system-driver refusal; adding no-turnip returned REFUSED. The native C API
+harness also passed under the probe APK UID, with no Termux library access.
+
+## Guest rendering proof
+
+tests/guest/metalclear.c creates a Metal texture, clears it to magenta via a
+render pass, waits for completion and reads 16 RGBA pixels back. It can be
+built with the upstream Xcode test build or, on Linux, using the small
+explicit-ABI test builder:
+
+    ANDROID_NDK=/path/to/ndk scripts/build-metalclear-linux.sh
+
+The Linux-built executable was run on the original prepared firmware under
+the app UID, in an isolated ikernel process with a separate scratch directory
+and GPU host/socket. Results on the actual SM-S918B (twice):
+
+    Metal device: Turnip Adreno (TM) 740
+    Metal clear readback: 16/16 correct; first RGBA=255,0,255,255
+    exit 0
+
+This proves the guest Metal command and readback path, not the full SpringBoard
+display, shader compilation, performance or guest daemon stability. The
+existing installation was not replaced; the temporary guest executable was
+removed from its root after the test. The developer binaries and logs remain
+under files/dev/s23-gpu-test.
