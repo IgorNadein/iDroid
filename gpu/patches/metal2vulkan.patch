@@ -1252,7 +1252,7 @@ index 2d286c1820a8912805071ac43faca0bba86f0892..0f4461c06c98f6a53fc6465f9b092380
 +    assert!(pipe.graphics.color_attachments[2].is_some());
 +}
 diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
-index d7e51033c8ddd41330ad71dea4641ce2750312bc..da7cfc37ba25295df1b1c36e55552a19b7312456 100644
+index d7e51033c8ddd41330ad71dea4641ce2750312bc..6ed5c1707324fdaf14e8559a4a0ea736ad158d26 100644
 --- a/crates/metal2vulkan/src/cache/mod.rs
 +++ b/crates/metal2vulkan/src/cache/mod.rs
 @@ -60,7 +60,7 @@ mod tests;
@@ -1269,7 +1269,7 @@ index d7e51033c8ddd41330ad71dea4641ce2750312bc..da7cfc37ba25295df1b1c36e55552a19
  /// behaviour and also bumps this version. The commit that bumps it says what changed; this comment
  /// keeps no history.
 -pub const RUNTIME_VERSION: u32 = 2595;
-+pub const RUNTIME_VERSION: u32 = 2596;
++pub const RUNTIME_VERSION: u32 = 2597;
  
  /// Writes a digest as lowercase hex.
  pub(crate) fn write_hex(f: &mut fmt::Formatter<'_>, name: &str, hash: &Hash256) -> fmt::Result {
@@ -1327,10 +1327,39 @@ index 7b9b1ecea27c79324a0aedf2abc424d2f25a56a2..9cd0d7eae15c6cc7649843c40c5e3c81
  
  Where the device lists `VK_EXT_pipeline_robustness`, reports the feature below, and its
 diff --git a/crates/metal2vulkan-runtime/src/render_pass.rs b/crates/metal2vulkan-runtime/src/render_pass.rs
-index 6613f2ea0c326f154f0f0bd81895e1574b968384..5bdb469121caf8e93c57efc7b694b99bceaf6e3a 100644
+index 6613f2ea0c326f154f0f0bd81895e1574b968384..112805dc05fb60d58c97f6d66f08ee0dba59fd38 100644
 --- a/crates/metal2vulkan-runtime/src/render_pass.rs
 +++ b/crates/metal2vulkan-runtime/src/render_pass.rs
-@@ -235,6 +235,14 @@ impl Shape {
+@@ -63,7 +63,8 @@ pub(crate) struct Form {
+     /// Each colour attachment's format by index, `UNDEFINED` for none, and past them the second
+     /// planes of the colours Metal holds in two planes.
+     pub(crate) colors: Vec<vk::Format>,
+-    /// How many of `colors`' last entries are second planes, which are no input attachments.
++    /// How many of `colors`' last entries are second planes. An ordered own-input
++    /// form may also reference them, within the existing input-slot budget.
+     pub(crate) planes: usize,
+     /// The depth and the stencil attachment's formats, `UNDEFINED` for none: one attachment of
+     /// the format, where both are set.
+@@ -128,7 +129,7 @@ impl Shape {
+     /// The object a pipeline of `form` is made against, of the own inputs form where `inputs`,
+     /// else of the no inputs form: its attachments loaded and stored, the colours of the own
+     /// inputs form in the general layout, and the rest in the attachment layout.
+-    pub(crate) fn of(form: &Form, inputs: bool) -> Shape {
++    pub(crate) fn of(form: &Form, inputs: bool, ordered_planes: bool) -> Shape {
+         let mut attachments = Vec::new();
+         let ops = (vk::AttachmentLoadOp::LOAD, vk::AttachmentStoreOp::STORE);
+         let layout = match inputs {
+@@ -144,7 +145,8 @@ impl Shape {
+             })
+             .collect();
+         let metal = form.colors.len() - form.planes;
+-        let inputs = inputs.then(|| colors[..metal.min(IN_PLACE_COLORS as usize)].to_vec());
++        let bound = input_count(metal, form.planes, ordered_planes);
++        let inputs = inputs.then(|| colors[..bound].to_vec());
+         let format = match form.depth {
+             vk::Format::UNDEFINED => form.stencil,
+             depth => depth,
+@@ -235,6 +237,14 @@ impl Shape {
              .pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS)
              .color_attachments(&colors)
              .input_attachments(&inputs);
@@ -1345,6 +1374,90 @@ index 6613f2ea0c326f154f0f0bd81895e1574b968384..5bdb469121caf8e93c57efc7b694b99b
          if !resolves.is_empty() {
              subpass = subpass.resolve_attachments(&resolves);
          }
+@@ -428,7 +438,7 @@ impl RenderPasses {
+             return Ok(held);
+         }
+         compat.retain(|c| c.object.strong_count() > 0);
+-        let made = Shape::of(form, inputs).make(core)?;
++        let made = Shape::of(form, inputs, core.ordered_color).make(core)?;
+         compat.push(Compat {
+             form: form.clone(),
+             inputs,
+@@ -496,12 +506,29 @@ pub(crate) fn own_input(t: &Target) -> bool {
+         && t.attachment.input()
+ }
+ 
+-/// Whether `pass` renders through the own inputs form: each colour attachment it attaches below
+-/// [`IN_PLACE_COLORS`] is its own input ([`own_input`]).
+-pub(crate) fn own_inputs(pass: &Pass) -> bool {
+-    (pass.colors.iter().take(IN_PLACE_COLORS as usize))
+-        .flatten()
+-        .all(own_input)
++/// The physical input slots of a form, with holes preserved. Ordered split
++/// planes use the same appended indices as their fragment outputs. Do not
++/// truncate the plane set: if it exceeds the four-slot layout, retain the
++/// original color-only form and let programmable blends remain refused.
++pub(crate) fn input_count(metal: usize, planes: usize, ordered_planes: bool) -> usize {
++    let bound = IN_PLACE_COLORS as usize;
++    if ordered_planes && planes != 0 && metal + planes <= bound {
++        metal + planes
++    } else {
++        metal.min(bound)
++    }
++}
++
++/// Exactly the physical attachment slots that the subpass references as
++/// inputs. Keep holes in color slots; append the actual alpha views.
++pub(crate) fn input_targets(pass: &Pass, bound: usize) -> impl Iterator<Item = Option<&Target>> {
++    pass.colors.iter().map(Option::as_ref)
++        .chain(pass.planes.iter().map(Some))
++        .take(bound)
++}
++
++fn own_inputs(pass: &Pass, bound: usize) -> bool {
++    input_targets(pass, bound).flatten().all(own_input)
+ }
+ 
+ /// What a pass's begins name: its render pass object, and the twin that loads every attachment;
+@@ -511,6 +538,7 @@ pub(crate) struct Begun {
+     held: Arc<BegunHeld>,
+     clears: Vec<vk::ClearValue>,
+     inputs: bool,
++    input_count: usize,
+ }
+ 
+ /// The objects of a pass's begins that its command buffer keeps.
+@@ -533,6 +561,11 @@ impl Begun {
+         self.inputs
+     }
+ 
++    /// The number of physical input reference slots in this exact subpass.
++    pub(crate) fn input_count(&self) -> usize {
++        self.input_count
++    }
++
+     /// Records `vkCmdBeginRenderPass2` of `pass` into `command`; `resumed`, again after the
+     /// encoder ended it early, through the twin that loads every attachment.
+     ///
+@@ -712,8 +745,8 @@ pub(crate) fn begun(core: &Arc<Core>, pass: &Pass) -> Result<Begun, Error> {
+         )
+     });
+     // Of the own inputs form, each colour attachment below the bound is its own input.
+-    let inputs = own_inputs(pass);
+-    let bound = metal.min(IN_PLACE_COLORS as usize);
++    let bound = input_count(metal, pass.planes.len(), core.ordered_color);
++    let inputs = own_inputs(pass, bound);
+     let input_refs = inputs.then(|| colors[..bound].to_vec());
+     let mut kept = lock(&passes.kept);
+     let shape = Shape {
+@@ -741,6 +774,7 @@ pub(crate) fn begun(core: &Arc<Core>, pass: &Pass) -> Result<Begun, Error> {
+         }),
+         clears: laid.iter().map(|l| l.clear).collect(),
+         inputs,
++        input_count: if inputs { bound } else { 0 },
+     })
+ }
+ 
 diff --git a/crates/metal2vulkan/src/pipeline/link.rs b/crates/metal2vulkan/src/pipeline/link.rs
 index 8bd9c538a1bd350e6680ba82e11ef7cb18582787..e5cd16f3536b5ecfc3f41f401226f812bb811e97 100644
 --- a/crates/metal2vulkan/src/pipeline/link.rs
@@ -1453,7 +1566,7 @@ index ee6298998521e63469bd69ebe125d6f79957b6fc..39a39f7904cadf069e9e2fe97bef87cb
              false => crate::pipeline::extended_blend::plane_blend(&a, p).map_err(at)?,
          };
 diff --git a/crates/metal2vulkan/src/tests/engine_extended_range/targets.rs b/crates/metal2vulkan/src/tests/engine_extended_range/targets.rs
-index 4c1e9c880e12050a928afc9fb161f93a69aebfbc..97630ee1e1a19f06792d1abce13e9f636ef8d9f2 100644
+index 4c1e9c880e12050a928afc9fb161f93a69aebfbc..e6042025be258fcd4478c34ad12c53536a1e0b1a 100644
 --- a/crates/metal2vulkan/src/tests/engine_extended_range/targets.rs
 +++ b/crates/metal2vulkan/src/tests/engine_extended_range/targets.rs
 @@ -366,6 +366,11 @@ fn fragment_outputs_to_unorm_targets_write_codes() {
@@ -1468,7 +1581,7 @@ index 4c1e9c880e12050a928afc9fb161f93a69aebfbc..97630ee1e1a19f06792d1abce13e9f63
                          (false, false, "over") => (
                              V::ONE_MINUS_SRC1_ALPHA,
                              Some([0, 1, 2, 3].map(FactorLane::Output)),
-@@ -878,3 +883,50 @@ fn two_plane_targets_render_their_alpha_planes_past_the_last_attachment() {
+@@ -878,3 +883,89 @@ fn two_plane_targets_render_their_alpha_planes_past_the_last_attachment() {
          assert!(is_cause(&e, FormatCause::TwoPlaneBlend), "{stem}: {e}");
      }
  }
@@ -1519,3 +1632,410 @@ index 4c1e9c880e12050a928afc9fb161f93a69aebfbc..97630ee1e1a19f06792d1abce13e9f63
 +        check_words_valid(&w, &s.requirements, &p).expect("SPIR-V validation");
 +    }
 +}
++
++
++/// Export only a synthetic translated fragment shader for the independent
++/// ordered-blend GPU probe. No guest libraries or firmware are read.
++#[test]
++fn ordered_split_destination_over_probe_shader() {
++    use crate::metal::BlendFactor as F;
++    use crate::pipeline::sym::SampledType;
++    let groups = match llvm_assemble(&engine_dir().join("color_groups.ll")) {
++        Ok(b) => b,
++        Err(AssembleError::Missing(why)) => { eprintln!("SKIPPED: {why}"); return; }
++        Err(AssembleError::Rejected(why)) => panic!("llvm-as: {why}"),
++    };
++    let p = venue("lavapipe");
++    let mut r = RenderLinkInputs::new();
++    let mut a = ColorAttachmentDescriptor::new(PixelFormat::RGB10A82PXR10);
++    a.blending_enabled = true;
++    a.source_rgb_blend_factor = F::OneMinusDestinationAlpha;
++    a.source_alpha_blend_factor = F::OneMinusDestinationAlpha;
++    a.destination_rgb_blend_factor = F::One;
++    a.destination_alpha_blend_factor = F::One;
++    r.color_attachments[0] = Some(a);
++    let mut inputs = fragment_inputs(&r, &p);
++    inputs.unattached_colors = [1,2,3,4].into_iter().collect();
++    inputs.input_attachments = BTreeMap::from([(0, SampledType::Float), (1, SampledType::Float)]);
++    let v = compile(&groups, "cg_cover", &p).expect("vertex");
++    let f = compile_with(&groups, "cg_five", &p, &inputs).expect("ordered fragment");
++    let l = link(&[&v, &f], &render(&r), &p).expect("ordered link");
++    let words = relocate(&f, &l.table).expect("relocate");
++    check_words_valid(&words, &f.requirements, &p).expect("SPIR-V validation");
++    assert_eq!(l.layout.sets.len(), 4);
++    assert!(l.layout.sets[..3].iter().all(|s| s.bindings.is_empty()));
++    assert!(l.layout.push_constants.is_empty());
++    assert_eq!(l.layout.sets[3].bindings.len(), 2);
++    if let Some(path) = std::env::var_os("IDROID_ORDERED_PROBE_SPV") {
++        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
++        std::fs::write(path, bytes).expect("write synthetic probe shader");
++    }
++}
+diff --git a/crates/metal2vulkan-runtime/src/pass.rs b/crates/metal2vulkan-runtime/src/pass.rs
+index 45de8de36205079ee291d19411ce04e9ca03bf13..2feea62cf56aa94b17478f6e8392ceb8b4e73f12 100644
+--- a/crates/metal2vulkan-runtime/src/pass.rs
++++ b/crates/metal2vulkan-runtime/src/pass.rs
+@@ -1338,8 +1338,11 @@ impl Pass {
+         // of one subpass takes, as its subpass's own input attachment in a pass of the own inputs
+         // form, and the same in one of the no inputs form (`crate::render_pass`).
+         if !core.feedback_loop {
+-            let bound = metal2vulkan::pipeline::IN_PLACE_COLORS as usize;
+-            for t in pass.colors.iter_mut().take(bound).flatten() {
++            let bound = crate::render_pass::input_count(
++                pass.colors.len(), pass.planes.len(), core.ordered_color);
++            let targets = pass.colors.iter_mut().map(Option::as_mut)
++                .chain(pass.planes.iter_mut().map(Some));
++            for t in targets.take(bound).flatten() {
+                 if crate::render_pass::own_input(t) {
+                     t.layout = vk::ImageLayout::GENERAL;
+                 }
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index 61b0456130da71e8dff08825e847f6be9ac3fb5e..9afa21ffa789810ffe0b866501ebfa5ad294c03c 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -2531,11 +2531,12 @@ impl RenderCommandEncoder {
+             // Binding `c` the view of colour `c` where the pass renders it as its own input, in
+             // the general layout it renders it in; the others stay unwritten, as no read takes
+             // them (a partially bound binding).
+-            let infos: Vec<(u32, [vk::DescriptorImageInfo; 1])> = (self.pass.colors.iter())
+-                .take(IN_PLACE_COLORS as usize)
++            let bound = self.pass.objects.as_ref().map_or(0, |objects| objects.input_count());
++            let infos: Vec<(u32, [vk::DescriptorImageInfo; 1])> =
++                crate::render_pass::input_targets(&self.pass, bound)
+                 .enumerate()
+                 .filter_map(|(color, t)| {
+-                    let t = t.as_ref().filter(|t| crate::render_pass::own_input(t))?;
++                    let t = t.filter(|t| crate::render_pass::own_input(t))?;
+                     let info = vk::DescriptorImageInfo::default()
+                         .image_view(t.attachment.view)
+                         .image_layout(vk::ImageLayout::GENERAL);
+diff --git a/crates/metal2vulkan-runtime/src/surface.rs b/crates/metal2vulkan-runtime/src/surface.rs
+index f68e087842c9ad8d23fc09784a9c77472e65204d..ca16464c799a609a9a046e0da758bdbab971a032 100644
+--- a/crates/metal2vulkan-runtime/src/surface.rs
++++ b/crates/metal2vulkan-runtime/src/surface.rs
+@@ -336,8 +336,9 @@ pub(crate) struct PlanePlan {
+     /// attachment feedback loop: its image takes the feedback usage where the handle's query
+     /// offers it with the rest ([`Query::plane`]), else a draw reads it through its shadow.
+     pub(crate) looped: bool,
+-    /// A pass renders the plane on a device without the attachment feedback loop: its image takes
+-    /// the input attachment usage where the handle's query offers it with the rest and its
++    /// A pass may render the plane through input attachments (including ordered blending on
++    /// feedback-capable devices): its image takes the input attachment usage where the handle's
++    /// query offers it with the rest and its
+     /// tiling's features hold the colour attachment ([`Query::plane`]), so a render pass object's
+     /// subpass of the own inputs form takes it as its own input attachment (`crate::render_pass`);
+     /// else a pass that attaches it takes the no inputs form.
+@@ -539,30 +540,38 @@ impl Query<'_> {
+         };
+         tiling_verdict(at, offered, features)?;
+         let alone = linear_alone(offered, own);
+-        let looped = offered | vk::ImageUsageFlags::ATTACHMENT_FEEDBACK_LOOP_EXT;
+-        let keeps = |features| tiling_verdict(at, looped, features).is_ok();
+-        if plan.looped && self.external(plan.format, looped, &list).is_some_and(keeps) {
+-            return Ok(PlaneImage {
+-                usage: looped,
+-                list,
+-                linear: alone,
+-            });
+-        }
+-        let inputs = offered | vk::ImageUsageFlags::INPUT_ATTACHMENT;
+-        let rendered = offered.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT) && !alone;
+-        let keeps = |features| tiling_verdict(at, inputs, features).is_ok();
+-        if plan.inputs && rendered && self.external(plan.format, inputs, &list).is_some_and(keeps) {
+-            return Ok(PlaneImage {
+-                usage: inputs,
+-                list,
+-                linear: alone,
+-            });
+-        }
+-        Ok(PlaneImage {
+-            usage: offered,
+-            list,
+-            linear: alone,
+-        })
++        let usage = plane_read_usage(offered, plan.looped, plan.inputs, alone, |usage| {
++            self.external(plan.format, usage, &list)
++                .is_some_and(|features| tiling_verdict(at, usage, features).is_ok())
++        });
++        Ok(PlaneImage { usage, list, linear: alone })
++    }
++}
++
++/// Keep existing sampled feedback when possible, and add ordered input access
++/// only when the external-image query permits the combination. A driver that
++/// refuses both together keeps its earlier feedback-only behavior. A format
++/// which needs a linear-only stand-in is never advertised as an own input.
++pub(crate) fn plane_read_usage(
++    base: vk::ImageUsageFlags,
++    looped: bool,
++    inputs: bool,
++    alone: bool,
++    accepts: impl Fn(vk::ImageUsageFlags) -> bool,
++) -> vk::ImageUsageFlags {
++    use vk::ImageUsageFlags as U;
++    let inputs = inputs && base.contains(U::COLOR_ATTACHMENT) && !alone;
++    let feedback = base | U::ATTACHMENT_FEEDBACK_LOOP_EXT;
++    let input = base | U::INPUT_ATTACHMENT;
++    let both = feedback | U::INPUT_ATTACHMENT;
++    if looped && inputs && accepts(both) {
++        both
++    } else if looped && accepts(feedback) {
++        feedback
++    } else if inputs && accepts(input) {
++        input
++    } else {
++        base
+     }
+ }
+ 
+diff --git a/crates/metal2vulkan-runtime/src/tests/render_pass.rs b/crates/metal2vulkan-runtime/src/tests/render_pass.rs
+index ac68cedef78b5f742e736ac7cd9c45f142593259..d9696265d21a0bf018512f09d2a1761008a6871d 100644
+--- a/crates/metal2vulkan-runtime/src/tests/render_pass.rs
++++ b/crates/metal2vulkan-runtime/src/tests/render_pass.rs
+@@ -33,7 +33,7 @@ fn form(colors: &[vk::Format], planes: usize, depth: vk::Format, stencil: vk::Fo
+ fn colours_by_index_and_one_depth_and_stencil_attachment() {
+     for inputs in [false, true] {
+         let ([colors, resolves, depth_stencil], _) =
+-            Shape::of(&form(&[A, NONE, B], 0, D, D), inputs).references();
++            Shape::of(&form(&[A, NONE, B], 0, D, D), inputs, false).references();
+         let each = |f: vk::Format| Some((f, FOUR));
+         assert!(colors == [each(A), None, each(B)]);
+         assert!(resolves.is_empty());
+@@ -46,29 +46,29 @@ fn the_own_inputs_form_takes_each_colour_below_four_as_its_own_input() {
+     let each = |f: vk::Format| Some((f, FOUR));
+     // Five colours and a second plane: the inputs are the first four colours, absent ones none.
+     let colors = [A, NONE, B, A, B, vk::Format::R8_UNORM];
+-    let own = Shape::of(&form(&colors, 1, D, D), true);
++    let own = Shape::of(&form(&colors, 1, D, D), true, false);
+     let (_, inputs) = own.references();
+     assert!(inputs == Some(vec![each(A), None, each(B), each(A)]));
+     assert!(own.inputs_are_colors());
+     // Two colours and a plane: the plane is no input.
+     let (_, inputs) =
+-        Shape::of(&form(&[A, B, vk::Format::R8_UNORM], 1, NONE, NONE), true).references();
++        Shape::of(&form(&[A, B, vk::Format::R8_UNORM], 1, NONE, NONE), true, false).references();
+     assert!(inputs == Some(vec![each(A), each(B)]));
+     // No colour: no input, the form still its own.
+-    let (_, inputs) = Shape::of(&form(&[], 0, D, NONE), true).references();
++    let (_, inputs) = Shape::of(&form(&[], 0, D, NONE), true, false).references();
+     assert!(inputs == Some(Vec::new()));
+ }
+ 
+ #[test]
+ fn the_no_inputs_form_takes_no_input() {
+-    let (_, inputs) = Shape::of(&form(&[A, B], 0, D, D), false).references();
++    let (_, inputs) = Shape::of(&form(&[A, B], 0, D, D), false, false).references();
+     assert!(inputs.is_none());
+ }
+ 
+ #[test]
+ fn second_planes_are_colours_past_metal_s() {
+     let ([colors, _, depth_stencil], _) =
+-        Shape::of(&form(&[A, vk::Format::R8_UNORM], 1, NONE, NONE), false).references();
++        Shape::of(&form(&[A, vk::Format::R8_UNORM], 1, NONE, NONE), false, false).references();
+     assert!(colors == [Some((A, FOUR)), Some((vk::Format::R8_UNORM, FOUR))]);
+     assert!(depth_stencil == [None]);
+ }
+@@ -76,16 +76,16 @@ fn second_planes_are_colours_past_metal_s() {
+ #[test]
+ fn one_depth_and_stencil_attachment() {
+     let stencil = vk::Format::S8_UINT;
+-    let ([_, _, only], _) = Shape::of(&form(&[], 0, NONE, stencil), false).references();
++    let ([_, _, only], _) = Shape::of(&form(&[], 0, NONE, stencil), false, false).references();
+     assert!(only == [Some((stencil, FOUR))]);
+-    let ([_, _, depth], _) = Shape::of(&form(&[], 0, D, NONE), false).references();
++    let ([_, _, depth], _) = Shape::of(&form(&[], 0, D, NONE), false, false).references();
+     assert!(depth == [Some((D, FOUR))]);
+ }
+ 
+ #[test]
+ fn the_begin_again_loads_everything() {
+     for inputs in [false, true] {
+-        let shape = Shape::of(&form(&[A, B], 0, D, D), inputs);
++        let shape = Shape::of(&form(&[A, B], 0, D, D), inputs, false);
+         let load = vk::AttachmentLoadOp::LOAD;
+         assert!(shape
+             .resumed()
+@@ -198,3 +198,30 @@ mod on_device {
+         });
+     }
+ }
++
++
++#[test]
++fn ordered_input_form_preserves_holes_and_appended_alpha_slots() {
++    use crate::render_pass::input_count;
++    let each = |f| Some((f, FOUR));
++    let alpha = vk::Format::R8_UNORM;
++    let xr = vk::Format::A2R10G10B10_UNORM_PACK32;
++    // The logical XR target at 0, hole at 1, ordinary target at 2, alpha at 3.
++    let f = form(&[xr, NONE, B, alpha], 1, NONE, NONE);
++    let ordered = Shape::of(&f, true, true);
++    assert!(ordered.references().1 == Some(vec![each(xr), None, each(B), each(alpha)]));
++    assert!(ordered.inputs_are_colors());
++    assert!(Shape::of(&f, true, false).references().1 == Some(vec![each(xr), None, each(B)]));
++    assert!(Shape::of(&f, false, true).references().1.is_none());
++    // Two pairs fit the four physical input slots.
++    let f = form(&[xr, xr, alpha, alpha], 2, NONE, NONE);
++    assert!(Shape::of(&f, true, true).references().1 ==
++        Some(vec![each(xr), each(xr), each(alpha), each(alpha)]));
++    // Overflow does not advertise any of the appended planes.
++    let f = form(&[xr, B, xr, alpha, alpha], 2, NONE, NONE);
++    assert!(Shape::of(&f, true, true).references().1 ==
++        Some(vec![each(xr), each(B), each(xr)]));
++    assert_eq!(input_count(3, 2, true), 3);
++    assert_eq!(input_count(4, 1, true), 4);
++    assert_eq!(input_count(1, 1, false), 1);
++}
+diff --git a/crates/metal2vulkan-runtime/src/tests/surface.rs b/crates/metal2vulkan-runtime/src/tests/surface.rs
+index 59e3f0b259958cbc637cfb64d3b5c37996331fc5..7147441b2b017d30f46503c2bb13453bd2de8c7c 100644
+--- a/crates/metal2vulkan-runtime/src/tests/surface.rs
++++ b/crates/metal2vulkan-runtime/src/tests/surface.rs
+@@ -2983,3 +2983,29 @@ mod verdicts {
+         assert_eq!(type_of(&[0b1010, 0b1110], 0, 0b0001), Some(1));
+     }
+ }
++
++
++#[test]
++fn surface_read_usage_preserves_feedback_and_requires_combined_query() {
++    use ash::vk::ImageUsageFlags as U;
++    use crate::surface::plane_read_usage;
++    let base = U::COLOR_ATTACHMENT | U::SAMPLED | U::TRANSFER_SRC | U::TRANSFER_DST;
++    let feedback = base | U::ATTACHMENT_FEEDBACK_LOOP_EXT;
++    let input = base | U::INPUT_ATTACHMENT;
++    let both = feedback | U::INPUT_ATTACHMENT;
++    for (looped, inputs, alone, accepted, expected) in [
++        (true, true, false, vec![both], both),
++        (true, true, false, vec![feedback, input], feedback),
++        (true, true, false, vec![input], input),
++        (true, true, false, vec![], base),
++        (true, false, false, vec![both, feedback], feedback),
++        (false, true, false, vec![both, input], input),
++        (false, true, true, vec![input], base),
++        (true, true, true, vec![both, feedback], feedback),
++    ] {
++        let got = plane_read_usage(base, looped, inputs, alone, |u| accepted.contains(&u));
++        assert_eq!(got.as_raw(), expected.as_raw());
++    }
++    let sampled = base & !U::COLOR_ATTACHMENT;
++    assert_eq!(plane_read_usage(sampled, false, true, false, |_| true).as_raw(), sampled.as_raw());
++}
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..69d9d294c0b6e3c45bd194f8199dc9904d205bcf 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -2798,6 +2798,8 @@ struct Plan {
+     /// query makes the plane with the sampled and feedback usages at the texture's extent
+     /// ([`planned`]).
+     plane_loop: bool,
++    /// The separate alpha image's query accepts input attachment usage too.
++    plane_inputs: bool,
+ }
+ 
+ impl Plan {
+@@ -2923,6 +2925,9 @@ impl Plan {
+         if looped {
+             usage |= vk::ImageUsageFlags::ATTACHMENT_FEEDBACK_LOOP_EXT;
+         }
++        if render && self.plane_inputs {
++            usage |= vk::ImageUsageFlags::INPUT_ATTACHMENT;
++        }
+         Plan {
+             format,
+             usage,
+@@ -3246,7 +3251,10 @@ fn check_over(
+     // attachment (`Plan::linear_inputs`); else a pass that attaches it takes the no inputs form.
+     let renders = plan.aspects == vk::ImageAspectFlags::COLOR
+         && plan.usage.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT);
+-    if !spilled && extent && features && !core.feedback_loop && renders && attached {
++    if !spilled && extent && features
++        && (!core.feedback_loop || core.ordered_color)
++        && renders && attached
++    {
+         plan.linear_inputs = true;
+         plan.linear_inputs = fits(linear_extent(core, shape, plan, laid.handle()));
+     }
+@@ -3843,15 +3851,24 @@ fn planned(
+     // renders it in, in place of the attachment layout. Else a pass that attaches it takes the no
+     // inputs form.
+     let input = vk::ImageUsageFlags::INPUT_ATTACHMENT;
+-    let inputs = !core.feedback_loop
++    let ordered_split = core.ordered_color && formats::second_plane(pf).is_some();
++    let input_properties = if (!core.feedback_loop || core.ordered_color)
+         && properties.is_some()
+         && plan.aspects == vk::ImageAspectFlags::COLOR
+         && image_usage.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT)
+         && plan.supported.contains(input)
+-        && takes(&core.image_format_properties(&info.usage(image_usage | input)));
++    {
++        core.image_format_properties(&info.usage(image_usage | input))
++    } else {
++        None
++    };
++    let inputs = fits(&input_properties);
+     if inputs {
++        properties = input_properties;
+         image_usage |= input;
+-        if plan.home == vk::ImageLayout::ATTACHMENT_OPTIMAL {
++        // A feedback-capable device keeps its current home layout; only an
++        // ordered render pass will transition the image to GENERAL.
++        if !core.feedback_loop && plan.home == vk::ImageLayout::ATTACHMENT_OPTIMAL {
+             plan.home = vk::ImageLayout::GENERAL;
+         }
+     }
+@@ -3882,6 +3899,22 @@ fn planned(
+             plan.plane_loop = fits(&core.image_format_properties(&info));
+         }
+     }
++    // Independently query the actual alpha image, including its existing
++    // feedback usage. Never claim support for a pair based only on RGB.
++    if ordered_split && inputs {
++        plan.plane_inputs = true;
++        if let Some(second) = plan.second_of(d) {
++            let info = vk::PhysicalDeviceImageFormatInfo2::default()
++                .format(second.format)
++                .ty(shape.image_type)
++                .tiling(vk::ImageTiling::OPTIMAL)
++                .usage(second.usage)
++                .flags(second.flags(shape));
++            plan.plane_inputs = fits(&core.image_format_properties(&info));
++        } else {
++            plan.plane_inputs = false;
++        }
++    }
+     if !plan.read && !attachment_reads {
+         plan.sampled = None;
+     }
+@@ -4171,6 +4204,7 @@ fn form(core: &Core, d: &TextureDescriptor, usage: TextureUsage) -> Result<Plan,
+         linear_loop: false,
+         linear_inputs: false,
+         plane_loop: false,
++        plane_inputs: false,
+     })
+ }
+ 
+@@ -4468,7 +4502,13 @@ fn without_loop_where_unfit<T>(
+     plan: &mut Plan,
+     mut attempt: impl FnMut(&Plan) -> Result<T, Unmade>,
+ ) -> Result<T, Unmade> {
+-    let made = attempt(plan);
++    let mut made = attempt(plan);
++    // If adding input usage prevents the linear layout from fitting, retain
++    // the previously supported feedback path before trying a plain image.
++    if matches!(made, Err(Unmade::Unfit(_))) && plan.linear_loop && plan.linear_inputs {
++        plan.linear_inputs = false;
++        made = attempt(plan);
++    }
+     if matches!(made, Err(Unmade::Unfit(_))) && (plan.linear_loop || plan.linear_inputs) {
+         plan.linear_loop = false;
+         plan.linear_inputs = false;
+@@ -9162,7 +9202,7 @@ impl Device {
+             format: plan.format,
+             usage: plan.linear_usage(),
+             looped: plan.reads_attachments() && self.core().feedback_loop,
+-            inputs: !self.core().feedback_loop
++            inputs: (!self.core().feedback_loop || self.core().ordered_color)
+                 && plan.aspects == vk::ImageAspectFlags::COLOR
+                 && plan.usage.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT),
+             view_formats: plan.view_formats.clone(),

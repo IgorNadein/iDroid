@@ -186,3 +186,39 @@ to a render-pass variant, including feedback-capable devices, and test
 the generated shader in that variant on Adreno. Do not select the
 programmable shader for a dynamic pass or a bare/no-input variant.
 Keep the installed baseline APK unchanged until that integration passes.
+
+### Ordered blending integration, phase 3: generated shader and plane bindings
+
+The generated synthetic AIR->SPIR-V fragment, validated and linked with
+set 3 input slots 0 and 1, ran the independent ordered-blend test on the
+S23 Ultra under both Termux and app UID/private Turnip. Each of the 32
+cases (8192 pixels) matched the quantized reference exactly. The GLSL
+control also passed. No guest shader bytes were used or exported.
+
+Prepare actual runtime attachment views for both backends: query optional
+input usage alongside the existing feedback usage on ordered-capable GPUs,
+including optimal textures, linear buffer-over textures (IOSurface's
+separate R8 alpha image included), and exported surfaces. Query the private
+alpha image independently. Keep the existing layout for feedback-capable
+devices. If combined usage is refused, retain the previous supported
+feedback path; never assume that the driver supports a combination from
+its individual usage bits. Linear-layout failure also retries without
+the additional input flag before dropping feedback.
+
+For the existing render-pass own-input backend, the pipeline compatibility
+shape, pass shape, layout selection and descriptor binding now agree on
+physical input slots, including appended alpha planes and holes. The
+existing four-slot descriptor budget is respected: if the complete pair
+set does not fit, keep the color-only form. A view without input usage
+or with a stand-in cannot be an own input. Host regression results:
+8 render-pass, 8 surface, 42 device-floor tests passed. Runtime cache
+version 2596 -> 2597.
+
+Remaining blocker: selecting and compiling the ordered render-pass variant
+on a feedback-capable GPU, safely handling ordinary shaders and sampled
+feedback reads in the same pass, and preventing a required-input shader
+from ever taking a bare/no-input variant. The new plane binding is
+wired into the existing render-pass backend, not yet selected for Turnip's
+dynamic rendering path. Actual IOSurface rendering and frame rate are not
+verified; keep baseline APK installed. Full Android build and runtime
+smoke pending. The previously documented source-audit debt remains.

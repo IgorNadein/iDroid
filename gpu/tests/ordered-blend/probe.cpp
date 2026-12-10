@@ -87,8 +87,9 @@ Image image(VkFormat format) {
   return im;
 }
 int main(int argc, char** argv) {
-  if (argc != 3) {
-    std::fprintf(stderr, "usage: %s vertex.spv fragment.spv\n", argv[0]);
+  const bool translated = argc == 4 && std::strcmp(argv[3], "--translated") == 0;
+  if (argc != 3 && !translated) {
+    std::fprintf(stderr, "usage: %s vertex.spv fragment.spv [--translated]\n", argv[0]);
     return 2;
   }
   auto app = init<VkApplicationInfo>(VK_STRUCTURE_TYPE_APPLICATION_INFO);
@@ -233,8 +234,20 @@ int main(int argc, char** argv) {
   }
   vkUpdateDescriptorSets(dev, 2, writes, 0, nullptr);
   auto plci = init<VkPipelineLayoutCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO);
-  plci.setLayoutCount = 1;
-  plci.pSetLayouts = &dsl;
+  // metal2vulkan puts its input attachments in set 3. Empty placeholders
+  // preserve the linked layout for this fixture with no other resources.
+  VkDescriptorSetLayout empty = VK_NULL_HANDLE;
+  std::array<VkDescriptorSetLayout, 4> layouts{};
+  if (translated) {
+    auto empty_ci = init<VkDescriptorSetLayoutCreateInfo>(VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO);
+    VKCHECK(vkCreateDescriptorSetLayout(dev, &empty_ci, nullptr, &empty));
+    layouts = {empty, empty, empty, dsl};
+    plci.setLayoutCount = layouts.size();
+    plci.pSetLayouts = layouts.data();
+  } else {
+    plci.setLayoutCount = 1;
+    plci.pSetLayouts = &dsl;
+  }
   VkPipelineLayout pl;
   VKCHECK(vkCreatePipelineLayout(dev, &plci, nullptr, &pl));
   VkShaderModule vs = shader(argv[1]), fs = shader(argv[2]);
@@ -334,7 +347,7 @@ int main(int argc, char** argv) {
         bi.pClearValues = clear;
         vkCmdBeginRenderPass(cmd, &bi, VK_SUBPASS_CONTENTS_INLINE);
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
-        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pl, 0, 1, &set, 0, nullptr);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pl, translated ? 3 : 0, 1, &set, 0, nullptr);
         // Exercise both overlap within one draw and overlap across draws. The
         // ordered-access extension supplies the dependency in rasterization order.
         if (multiple_draws) {
@@ -396,6 +409,7 @@ int main(int argc, char** argv) {
   vkDestroyPipelineLayout(dev, pl, nullptr);
   vkDestroyDescriptorPool(dev, pool, nullptr);
   vkDestroyDescriptorSetLayout(dev, dsl, nullptr);
+  if (empty) vkDestroyDescriptorSetLayout(dev, empty, nullptr);
   vkDestroyFramebuffer(dev, fb, nullptr);
   vkDestroyRenderPass(dev, rp, nullptr);
   for (auto& im : images) {
