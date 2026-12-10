@@ -100,3 +100,19 @@ notification, and pause/recovery through sleep/wake. This is a targeted
 transport regression, not proof that the original compositor stall or all
 GPU synchronization failures are fixed. Full GPU/guest fault injection and
 integration testing are still required. Keep baseline APK installed.
+
+### Ordered blending feasibility on Adreno
+
+The isolated owned GPU fixture in gpu/tests/ordered-blend proves ordered
+destination-over on split XR10/R8 optimal images, with no dual-source
+blending. Turnip supports VK_EXT_rasterization_order_attachment_access;
+32 cases and 8192 pixels matched the quantized CPU reference exactly in
+both Termux and the app UID's private Turnip environment. The initial
+unquantized shader accumulated up to seven RGB codes of error; explicit
+nearest-even code writes fixed that in the fixture. The runtime has not yet
+been changed to select this path. Its current sampled framebuffer fetch
+does not order overlapping fragments within a draw, and the own-input
+render pass path does not currently bind the split alpha plane. Next
+integrate the ordered input-attachment path in the runtime and translator,
+then run native runtime and actual compositor regressions. The fixture
+does not prove Metal half-tile precision or correctness on guest IOSurfaces.
