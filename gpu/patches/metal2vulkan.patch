@@ -714,7 +714,7 @@ index 501fde870372321329312c40629048a296b9b5f9..4fb4d3c6ccb331f61b6eeb84f18b4cc4
      core.counters.count(Metric::PipelinesCreated);
      core.counters.rise(Gauge::Pipelines);
 diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
-index 63b1cdd6a74d4c71449f439f00995abbffec951f..6ee43a626ab8a1dfb75aaedd1b1b8757755b8f81 100644
+index 63b1cdd6a74d4c71449f439f00995abbffec951f..a727d4a1269bb931ab020ee4f61841cebc3cdfcb 100644
 --- a/crates/metal2vulkan-runtime/src/render.rs
 +++ b/crates/metal2vulkan-runtime/src/render.rs
 @@ -370,6 +370,8 @@ pub(crate) struct Draws {
@@ -737,22 +737,23 @@ index 63b1cdd6a74d4c71449f439f00995abbffec951f..6ee43a626ab8a1dfb75aaedd1b1b8757
          writes_unbound: translated.writes_unbound_resources,
          unbound_storage: translated.unbound_storage_textures,
          writes_memory: translated.writes_memory,
-@@ -1988,6 +1994,14 @@ fn lowered_content(
+@@ -1988,6 +1994,15 @@ fn lowered_content(
          inputs.two_plane_slots = crate::pipeline::chroma_slots(Stage::Vertex, chroma.planes[0]);
          inputs.two_plane_handles = chroma.plane_handles;
      }
 +    if let Some(fragment) = keys.fragment_inputs.as_mut() {
 +        if core.local_read && inputs {
-+            // Dynamic rendering only requests the required split pair. Other
-+            // framebuffer fetches and texture reads use the existing path.
-+            fragment.input_attachments = metal2vulkan::pipeline::ordered_split_inputs(
++            // Offer complete split pairs. Only a programmable blend or an
++            // actual color input declares their descriptors. Ordinary sampled
++            // textures and nonsplit framebuffer fetches keep their old path.
++            fragment.input_attachments = metal2vulkan::pipeline::ordered_split_fetch_inputs(
 +                &descriptor.color_attachments, descriptor.raster_sample_count);
 +        }
 +    }
      if let Some(inputs) = keys.fragment_inputs.as_mut() {
          inputs.arrayed_fetches = (0..8).filter(|&color| arrays >> color & 1 == 1).collect();
          inputs.word_bound_buffers = word_bound(Stage::Fragment, 32);
-@@ -2206,6 +2220,9 @@ impl RenderCompiled {
+@@ -2206,6 +2221,9 @@ impl RenderCompiled {
          if draws.planes && core.planes_layout.is_none() {
              return Err(draw_input(DrawInputCause::DescriptorSet));
          }
@@ -762,7 +763,7 @@ index 63b1cdd6a74d4c71449f439f00995abbffec951f..6ee43a626ab8a1dfb75aaedd1b1b8757
          let samples = content.samples;
          let mut stages = Vec::new();
          let mut notes: Vec<_> = constexpr_notes(translator.profile(), &constexprs).collect();
-@@ -2889,6 +2906,11 @@ impl RenderCompiled {
+@@ -2889,6 +2907,11 @@ impl RenderCompiled {
              (Some(bare), false) => (Some(&bare.pass), false),
              _ => (self.pass.as_ref(), self.draws.inputs),
          };
@@ -774,7 +775,7 @@ index 63b1cdd6a74d4c71449f439f00995abbffec951f..6ee43a626ab8a1dfb75aaedd1b1b8757
          info = match pass {
              Some(pass) => info.render_pass(pass.handle()).subpass(0),
              None => info.push_next(&mut rendering),
-@@ -2909,12 +2931,37 @@ impl RenderCompiled {
+@@ -2909,12 +2932,37 @@ impl RenderCompiled {
          if topology == vk::PrimitiveTopology::PATCH_LIST {
              info = info.tessellation_state(&tessellation);
          }
@@ -814,7 +815,7 @@ index 63b1cdd6a74d4c71449f439f00995abbffec951f..6ee43a626ab8a1dfb75aaedd1b1b8757
      }
  }
  
-@@ -2973,6 +3020,13 @@ fn stage_module(
+@@ -2973,6 +3021,13 @@ fn stage_module(
      // translator's are, for the features device creation enabled.
      let module = unsafe { core.device.create_shader_module(&info, None) }
          .map_err(Error::vulkan("vkCreateShaderModule"))?;
@@ -1258,7 +1259,7 @@ index 60005d6d89564f2b413c891ec3010422f256547b..66d4698eb92c1e4babac764169edb263
          },
          None => part,
 diff --git a/crates/metal2vulkan/src/pipeline/extended_blend.rs b/crates/metal2vulkan/src/pipeline/extended_blend.rs
-index 422325999c73cb9b265c82d70b9346b59225380d..00e05b95bfad6a86a37547dd3c396fe4b4293096 100644
+index 422325999c73cb9b265c82d70b9346b59225380d..683ffffaa1790bcd0904a9bad637bf5c28b81692 100644
 --- a/crates/metal2vulkan/src/pipeline/extended_blend.rs
 +++ b/crates/metal2vulkan/src/pipeline/extended_blend.rs
 @@ -242,6 +242,21 @@ fn reads(pf: PixelFormat, b: &ExtendedUnormBlend) -> Option<([Read; 2], [vk::Ble
@@ -1283,7 +1284,7 @@ index 422325999c73cb9b265c82d70b9346b59225380d..00e05b95bfad6a86a37547dd3c396fe4
  /// Whether link blends an attachment of `pf` under Metal's blend `b` (the module docs): its
  /// factors and operations are covered. A blend a device lacks the features for is not told apart.
  pub(crate) fn covered(pf: PixelFormat, b: &ExtendedUnormBlend) -> bool {
-@@ -329,6 +344,45 @@ pub(crate) fn notes(pf: PixelFormat, b: &ExtendedUnormBlend) -> Vec<PrecisionNot
+@@ -329,6 +344,69 @@ pub(crate) fn notes(pf: PixelFormat, b: &ExtendedUnormBlend) -> Vec<PrecisionNot
      notes
  }
  
@@ -1313,6 +1314,30 @@ index 422325999c73cb9b265c82d70b9346b59225380d..00e05b95bfad6a86a37547dd3c396fe4
 +    inputs
 +}
 +
++/// Physical slots available for mandatory ordered reads of split XR10
++/// attachments. Unlike blend-only selection, this offers every complete
++/// pair, even when fixed-function blending is disabled. The fragment
++/// declares only those input descriptors it actually reads.
++pub fn ordered_split_fetch_inputs(
++    colors: &[Option<ColorAttachmentDescriptor>], samples: u32,
++) -> std::collections::BTreeMap<u32, crate::pipeline::SampledType> {
++    let mut inputs = std::collections::BTreeMap::new();
++    if samples != 1 {
++        return inputs;
++    }
++    let formats: Vec<_> = colors.iter().map(|c| c.map(|c| c.pixel_format)).collect();
++    for (color, alpha) in crate::metal::format::second_plane_attachments(&formats) {
++        if formats[color as usize] == Some(PixelFormat::RGB10A82PXR10)
++            && alpha < crate::pipeline::IN_PLACE_COLORS
++        {
++            for at in [color, alpha] {
++                inputs.insert(at, crate::pipeline::SampledType::Float);
++            }
++        }
++    }
++    inputs
++}
++
 +/// Low dual-source limits cannot blend an XR10 target beside other outputs.
 +/// BGR10_XR has no observable alpha channel. For premultiplied source-over,
 +/// put the source alpha in the spare output lane instead of a second output.
@@ -1329,7 +1354,7 @@ index 422325999c73cb9b265c82d70b9346b59225380d..00e05b95bfad6a86a37547dd3c396fe4
  /// Vulkan's blend of attachment `a`, of `BGR10_XR` or `BGRA10_XR`, or of `RGB10A8_2P_XR10`'s color
  /// plane, on `p` (the module docs): `None` without blending, `NotImplemented(Format)` where none
  /// is Metal's (naming `FormatCause::TwoPlaneBlend` for `RGB10A8_2P_XR10`),
-@@ -355,7 +409,11 @@ pub(crate) fn extended_blend(
+@@ -355,7 +433,11 @@ pub(crate) fn extended_blend(
          return Err(refused());
      }
      let b = ExtendedUnormBlend::of(a);
@@ -1342,7 +1367,7 @@ index 422325999c73cb9b265c82d70b9346b59225380d..00e05b95bfad6a86a37547dd3c396fe4
      let synthesized = reads.iter().any(|r| matches!(r, Read::Synthesized(..)));
      let factor = |r: Read| match r {
          Read::Constant(v) => v,
-@@ -377,9 +435,13 @@ pub(crate) fn extended_blend(
+@@ -377,9 +459,13 @@ pub(crate) fn extended_blend(
          dst_color: factor(reads[0]),
          color_op: rgb_op,
          src_alpha,
@@ -1463,7 +1488,7 @@ index 2d286c1820a8912805071ac43faca0bba86f0892..0f4461c06c98f6a53fc6465f9b092380
 +    assert!(pipe.graphics.color_attachments[2].is_some());
 +}
 diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
-index d7e51033c8ddd41330ad71dea4641ce2750312bc..3779c5faedaeb6388657b064b11781296a0c5f14 100644
+index d7e51033c8ddd41330ad71dea4641ce2750312bc..bf2395310c9cbf6ac3329967b63b255c8c5c08f5 100644
 --- a/crates/metal2vulkan/src/cache/mod.rs
 +++ b/crates/metal2vulkan/src/cache/mod.rs
 @@ -60,7 +60,7 @@ mod tests;
@@ -1471,7 +1496,7 @@ index d7e51033c8ddd41330ad71dea4641ce2750312bc..3779c5faedaeb6388657b064b1178129
  /// [`ARTIFACT_FORMAT_VERSION`]. The commit that bumps it says what changed; this comment keeps no
  /// history.
 -pub const SEMANTICS_VERSION: u32 = 2423;
-+pub const SEMANTICS_VERSION: u32 = 2426;
++pub const SEMANTICS_VERSION: u32 = 2427;
  
  /// The byte-layout version of encoded artifacts (`CompiledFunction::to_bytes` and the
  /// [`PipelineArtifact`] encodings). Every encoded artifact carries it, and a decode under another
@@ -1480,7 +1505,7 @@ index d7e51033c8ddd41330ad71dea4641ce2750312bc..3779c5faedaeb6388657b064b1178129
  /// behaviour and also bumps this version. The commit that bumps it says what changed; this comment
  /// keeps no history.
 -pub const RUNTIME_VERSION: u32 = 2595;
-+pub const RUNTIME_VERSION: u32 = 2598;
++pub const RUNTIME_VERSION: u32 = 2599;
  
  /// Writes a digest as lowercase hex.
  pub(crate) fn write_hex(f: &mut fmt::Formatter<'_>, name: &str, hash: &Hash256) -> fmt::Result {
@@ -1782,7 +1807,7 @@ index ee6298998521e63469bd69ebe125d6f79957b6fc..39a39f7904cadf069e9e2fe97bef87cb
              false => crate::pipeline::extended_blend::plane_blend(&a, p).map_err(at)?,
          };
 diff --git a/crates/metal2vulkan/src/tests/engine_extended_range/targets.rs b/crates/metal2vulkan/src/tests/engine_extended_range/targets.rs
-index 4c1e9c880e12050a928afc9fb161f93a69aebfbc..e6042025be258fcd4478c34ad12c53536a1e0b1a 100644
+index 4c1e9c880e12050a928afc9fb161f93a69aebfbc..507e65ae5ac4be8a833a2cd10a13e30594152fdc 100644
 --- a/crates/metal2vulkan/src/tests/engine_extended_range/targets.rs
 +++ b/crates/metal2vulkan/src/tests/engine_extended_range/targets.rs
 @@ -366,6 +366,11 @@ fn fragment_outputs_to_unorm_targets_write_codes() {
@@ -1797,7 +1822,7 @@ index 4c1e9c880e12050a928afc9fb161f93a69aebfbc..e6042025be258fcd4478c34ad12c5353
                          (false, false, "over") => (
                              V::ONE_MINUS_SRC1_ALPHA,
                              Some([0, 1, 2, 3].map(FactorLane::Output)),
-@@ -878,3 +883,89 @@ fn two_plane_targets_render_their_alpha_planes_past_the_last_attachment() {
+@@ -878,3 +883,136 @@ fn two_plane_targets_render_their_alpha_planes_past_the_last_attachment() {
          assert!(is_cause(&e, FormatCause::TwoPlaneBlend), "{stem}: {e}");
      }
  }
@@ -1886,6 +1911,53 @@ index 4c1e9c880e12050a928afc9fb161f93a69aebfbc..e6042025be258fcd4478c34ad12c5353
 +        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
 +        std::fs::write(path, bytes).expect("write synthetic probe shader");
 +    }
++}
++
++
++#[test]
++fn split_framebuffer_fetch_uses_ordered_local_inputs_only_when_available() {
++    use crate::device::requirements::VkFeature;
++    use crate::pipeline::artifact::PrecisionNote;
++    use crate::pipeline::sym::{ResourceKind, PushField};
++    let fetch = match llvm_assemble(&engine_dir().join("exf_fetch_blend.ll")) {
++        Ok(b) => b,
++        Err(AssembleError::Missing(why)) => { eprintln!("SKIPPED: {why}"); return; }
++        Err(AssembleError::Rejected(why)) => panic!("llvm-as: {why}"),
++    };
++    let Some(vertex) = fixture() else { return };
++    let p = venue("lavapipe");
++    assert!(p.fields().enabled.features.contains(&VkFeature::DynamicRenderingLocalRead));
++    assert!(p.fields().enabled.features.contains(&VkFeature::RasterizationOrderColorAttachmentAccess));
++    let mut r = RenderLinkInputs::new();
++    r.color_attachments[0] = Some(ColorAttachmentDescriptor::new(PixelFormat::RGB10A82PXR10));
++    // Include a hole and another format so alpha's physical index is 3.
++    r.color_attachments[2] = Some(ColorAttachmentDescriptor::new(PixelFormat::RGBA32Float));
++    let mut inputs = fragment_inputs(&r, &p);
++    inputs.input_attachments = crate::pipeline::ordered_split_fetch_inputs(&r.color_attachments, 1);
++    let f = compile_with(&fetch, "exf_fetch_blend", &p, &inputs).expect("ordered framebuffer fetch");
++    let slots: Vec<_> = f.interface.descriptors.iter().filter_map(|d| match d.slot.kind {
++        ResourceKind::InputAttachment(slot) => Some(slot), _ => None
++    }).collect();
++    assert_eq!(slots, [0,3]);
++    assert!(!f.interface.push.fields.iter().any(|field| matches!(field.field,
++        PushField::FetchedColor{..} | PushField::FetchedPlane{..})));
++    assert!(f.precision.contains(&PrecisionNote::ExtendedRangeFetch));
++    assert!(!f.precision.contains(&PrecisionNote::UnorderedFetchWithinDraw));
++    let v = compile(&vertex, "rt6_fill_vertex", &p).expect("vertex");
++    let l = link(&[&v, &f], &render(&r), &p).expect("ordered fetch link");
++    let w = relocate(&f, &l.table).expect("relocate");
++    check_words_valid(&w, &f.requirements, &p).expect("SPIR-V validation");
++    inputs.input_attachments.remove(&3);
++    let fallback = compile_with(&fetch, "exf_fetch_blend", &p, &inputs).expect("sampled fallback");
++    assert!(fallback.interface.push.fields.iter().any(|field| matches!(field.field, PushField::FetchedPlane{color:0})));
++    assert!(fallback.precision.contains(&PrecisionNote::UnorderedFetchWithinDraw));
++    // Even with a full slot pair supplied, a device without the feature
++    // must not emit the mandatory ordered variant.
++    inputs.input_attachments = crate::pipeline::ordered_split_fetch_inputs(&r.color_attachments, 1);
++    let mut old = p.clone();
++    old.edit(|fields| { fields.enabled.features.remove(&VkFeature::DynamicRenderingLocalRead); });
++    let fallback = compile_with(&fetch, "exf_fetch_blend", &old, &inputs).expect("legacy fallback");
++    assert!(fallback.precision.contains(&PrecisionNote::UnorderedFetchWithinDraw));
 +}
 diff --git a/crates/metal2vulkan-runtime/src/pass.rs b/crates/metal2vulkan-runtime/src/pass.rs
 index 45de8de36205079ee291d19411ce04e9ca03bf13..2feea62cf56aa94b17478f6e8392ceb8b4e73f12 100644
@@ -2424,22 +2496,22 @@ index fddcf55fb7dc1c8a5a306fd01426a371e754e1d5..2b176e5f313c696ff48384c45785a20c
          unbound_storage: false,
          writes_memory: false,
 diff --git a/crates/metal2vulkan/src/pipeline/mod.rs b/crates/metal2vulkan/src/pipeline/mod.rs
-index 77df4474f9aee7d7c1086a7c16224123956fe75b..68827187e68b6cf66c246561eea8c2c1f22356e0 100644
+index 77df4474f9aee7d7c1086a7c16224123956fe75b..eb2a91cfa6dbea3dfda4f1a77b972e7c2faa2e03 100644
 --- a/crates/metal2vulkan/src/pipeline/mod.rs
 +++ b/crates/metal2vulkan/src/pipeline/mod.rs
 @@ -117,6 +117,7 @@ pub use descriptor::{
      StageInputLayoutDescriptor, StageSource, TessellationDescriptor, TileRenderPipelineDescriptor,
      VertexAttributeDescriptor, VertexBufferLayoutDescriptor, VertexDescriptor,
  };
-+pub use extended_blend::ordered_split_inputs;
++pub use extended_blend::{ordered_split_inputs, ordered_split_fetch_inputs};
  pub use graphics::{
      BandPrimitive, BlendState, ColorAttachmentState, GraphicsState, LineBandState,
      TessellationState,
 diff --git a/crates/metal2vulkan-runtime/src/tests/two_plane_targets.rs b/crates/metal2vulkan-runtime/src/tests/two_plane_targets.rs
-index 69d2c1e0d9f53480831dc6427b031b35c3ac6669..73a4b8195d57b9bef0efe777a449d6fe6cb3b357 100644
+index 69d2c1e0d9f53480831dc6427b031b35c3ac6669..e716d4d365477150bf28ded2f9bfb47dcbb9fe02 100644
 --- a/crates/metal2vulkan-runtime/src/tests/two_plane_targets.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/two_plane_targets.rs
-@@ -794,4 +794,93 @@ mod on_device {
+@@ -794,4 +794,176 @@ mod on_device {
              );
          });
      }
@@ -2532,4 +2604,227 @@ index 69d2c1e0d9f53480831dc6427b031b35c3ac6669..73a4b8195d57b9bef0efe777a449d6fe
 +        });
 +    }
 +
++
++    /// Actual runtime framebuffer-fetch read of the two shared-buffer planes,
++    /// including overlapping fragments in a single draw. The owned fixture
++    /// computes (float4(position.xy, 1, -.5) + previous) * .5.
++    #[test]
++    fn dynamic_ordered_split_framebuffer_fetch() {
++        use metal2vulkan::metal::format::{YCbCrMatrix, YCbCrRange};
++        let load = |env: &str, file: &str| {
++            if let Some(path) = std::env::var_os(env) {
++                Library::from_air(&std::fs::read(path).expect("preassembled fixture"))
++                    .expect("fixture library")
++            } else {
++                library(&engine_dir().join(file)).expect("LLVM assembler required")
++            }
++        };
++        let vertex = load("IDROID_ORDERED_FETCH_VERTEX", "rt6_samples.ll");
++        let fragment = load("IDROID_ORDERED_FETCH_FRAGMENT", "exf_fetch_blend.ll");
++        each_device("dynamic ordered framebuffer fetch", |name, _, device| {
++            if !device.core().local_read {
++                println!("{name}: SKIPPED: dynamic local read is not enabled");
++                return;
++            }
++            let _indices = device.grant_indices(IndexClass::Texture, 1, 1).expect("index");
++            let mut d = RenderPipelineDescriptor::new(StageSource::Function(
++                FunctionDescriptor::new(vertex.function("rt6_fill_vertex").expect("vertex"))));
++            d.fragment = Some(StageSource::Function(FunctionDescriptor::new(
++                fragment.function("exf_fetch_blend").expect("fragment"))));
++            d.color_attachments[0] = Some(ColorAttachmentDescriptor::new(TWO));
++            let fetch = state(name, &device, &d);
++            assert_eq!(fetch.inner.compiled.draws.input_slots, 0b11);
++            assert!(fetch.inner.compiled.draws.fetched.is_empty());
++            assert!(fetch.inner.compiled.draws.planes_fetched.is_empty());
++            let align = |format| device.minimum_linear_texture_alignment(format).expect("alignment");
++            let rows = [u64::from(4*SIDE).next_multiple_of(align(TWO)),
++                u64::from(SIDE).next_multiple_of(align(PixelFormat::R8Unorm))];
++            let mut alpha = TextureDescriptor::new(TextureType::Type2D, PixelFormat::R8Unorm, SIDE, SIDE);
++            alpha.usage = TARGET;
++            let at = [0, (rows[0]*u64::from(SIDE)).next_multiple_of(
++                device.linear_memory_alignment(&alpha).unwrap_or(4096))];
++            let buffer = surface(name, &device, at[1]+rows[1]*u64::from(SIDE));
++            let mut two = TextureDescriptor::new(TextureType::Type2D, TWO, SIDE, SIDE);
++            two.usage = TARGET;
++            let target = buffer.new_ycbcr_texture(&two, Some(1),
++                [(at[0],rows[0]),(at[1],rows[1])],
++                (YCbCrRange::Full, YCbCrMatrix::Bt601)).expect("surface");
++            let queue = device.new_command_queue(4).expect("queue");
++            for (draws, instances) in [(1,1),(2,1),(1,2)] {
++                let clear = [0.25, -0.25, 0.0, 1.0];
++                let command = queue.command_buffer().expect("command");
++                let mut encoder = command.render_command_encoder(
++                    &pass(&[Some(&target)], Some(clear))).expect("encoder");
++                encoder.set_render_pipeline_state(&fetch).expect("state");
++                for _ in 0..draws {
++                    encoder.draw_primitives(PrimitiveType::Triangle, 0, 3, instances, 0)
++                        .expect("ordered framebuffer fetch draw");
++                }
++                encoder.end_encoding();
++                run(name, &command);
++                let (words, bytes) = surface_planes(&buffer, at, rows);
++                for i in 0..(SIDE*SIDE) as usize {
++                    let x = (i as u32%SIDE) as f32 + 0.5;
++                    let y = (i as u32/SIDE) as f32 + 0.5;
++                    let source = [x,y,1.,-0.5];
++                    let mut want = codes(clear.map(|v| v as f32));
++                    for _ in 0..draws*instances {
++                        let decoded = [
++                            through_half((want.0[0].min(1022) as f32-384.)/510.),
++                            through_half((want.0[1].min(1022) as f32-384.)/510.),
++                            through_half((want.0[2].min(1022) as f32-384.)/510.),
++                            through_half(want.1 as f32/255.),
++                        ];
++                        want = codes(std::array::from_fn(|c| (decoded[c]+source[c])*0.5));
++                    }
++                    let (rgb, top) = word(&words, i);
++                    assert_eq!(top,0,"{name}: pixel {i} padding");
++                    assert!(near((rgb,bytes[i] as u32),want),
++                        "{name}: {draws} draws {instances} instances pixel {i}: got {:?}, want {want:?}",(rgb,bytes[i]));
++                }
++            }
++            println!("{name}: ordered framebuffer fetch: 3 cases, {} pixels checked",3*SIDE*SIDE);
++        });
++    }
++
+ }
+diff --git a/crates/metal2vulkan/src/lower/fragment/color.rs b/crates/metal2vulkan/src/lower/fragment/color.rs
+index 5e8a7a5ad142192542c45982b8524ace3c4eb94f..7cef5b927dfd3b27aef4659946b568d01c7c745c 100644
+--- a/crates/metal2vulkan/src/lower/fragment/color.rs
++++ b/crates/metal2vulkan/src/lower/fragment/color.rs
+@@ -113,6 +113,9 @@ pub struct ColorInput {
+     /// The read takes its alpha lane from the attachment's alpha plane (`RGB10A8_2P_XR10`,
+     /// [`plane_alpha`]).
+     pub plane: bool,
++    /// Mandatory ordered input reads, not the optional pushed sampled path.
++    /// The physical alpha slot (even if this particular use reads RGB only).
++    pub ordered_plane: Option<u32>,
+ }
+ 
+ /// The form of a color value of AIR type `ty`, read or written: a scalar or 2 to 4 lanes of
+@@ -183,13 +186,27 @@ pub(super) fn select_param(cx: &mut SelectCx<'_>, b: &ParamBinding) -> Result<Co
+         let refused = Unsupported::format_use(FormatCause::ExtendedRangeRead);
+         return Err(refused.at_attachment(Attachment::Color(color)).into());
+     }
++    let ordered_plane = cx.inputs.extended_unorm_colors.get(&color)
++        .and_then(|e| ordered_plane(cx, color, *e));
+     let input = ColorInput {
+         param: b.param,
+         color,
+         form,
+         codes,
+         plane,
++        ordered_plane,
+     };
++    if let Some(alpha) = ordered_plane {
++        cx.families.fragment.inputs.insert(color, SampledType::Float);
++        if plane {
++            cx.families.fragment.inputs.insert(alpha, SampledType::Float);
++        }
++        cx.facts.insert(RuntimeFact::FramebufferFetch { color });
++        // The runtime must bind both declared views in GENERAL with the
++        // ordered color-access pipeline flag. No sampled fallback is emitted.
++        cx.families.stage_io.interface.decoded_fetches.insert(color);
++        return Ok(input);
++    }
+     // The read is ordered between draws alone, by the consumer's barriers: overlapping fragments
+     // of one draw are not.
+     cx.precision.insert(PrecisionNote::UnorderedFetchWithinDraw);
+@@ -255,6 +272,21 @@ pub(super) fn select_param(cx: &mut SelectCx<'_>, b: &ParamBinding) -> Result<Co
+     Ok(input)
+ }
+ 
++/// A complete split pair that can be read in rasterization order.
++fn ordered_plane(cx: &SelectCx<'_>, color: u32, e: ExtendedUnormColor) -> Option<u32> {
++    let alpha = e.plane?;
++    let features = &cx.profile.fields().enabled.features;
++    (e.pixel_format == crate::metal::PixelFormat::RGB10A82PXR10
++        && !cx.inputs.multisampled
++        && !cx.inputs.arrayed_fetches.contains(&color)
++        && features.contains(&VkFeature::DynamicRenderingLocalRead)
++        && features.contains(&VkFeature::RasterizationOrderColorAttachmentAccess)
++        && [color, alpha].into_iter().all(|slot| {
++            slot < crate::pipeline::IN_PLACE_COLORS
++                && cx.inputs.input_attachments.get(&slot) == Some(&SampledType::Float)
++        })).then_some(alpha)
++}
++
+ /// Plan the read of color input `b` of `form` of attachment `color`, a `BGR10_XR`, `BGRA10_XR` or
+ /// `RGB10A8_2P_XR10` attachment `e` held as the UNORM codes of its bits: the fields its texel's
+ /// decode reads (module docs). The function records `PrecisionNote::ExtendedRangeFetch` and its
+@@ -287,7 +319,8 @@ fn extended_unorm_read(
+         return Err(refused.at_attachment(Attachment::Color(color)).into());
+     }
+     let looped = VkFeature::AttachmentFeedbackLoopLayout;
+-    if plane && !cx.profile.fields().enabled.features.contains(&looped) {
++    if plane && ordered_plane(cx, color, e).is_none()
++        && !cx.profile.fields().enabled.features.contains(&looped) {
+         let refused = Unsupported::needs(Feature::FramebufferFetch, Capability::Feature(looped));
+         return Err(refused.at_attachment(Attachment::Color(color)).into());
+     }
+@@ -434,14 +467,22 @@ pub(super) fn value(
+     fb: &mut FunctionBuilder<'_>,
+     c: ColorInput,
+ ) -> BResult<SValue> {
+-    let texel = input_texel(cx, fb, c.color)?;
++    let texel = if c.ordered_plane.is_some() {
++        super::input::texel(cx, fb, c.color)?
++    } else {
++        input_texel(cx, fb, c.color)?
++    };
+     let texel = match c.codes {
+         Some(fields) => extended_unorm::fetched(fb, fields, texel)?,
+         None => texel,
+     };
+-    let texel = match c.plane {
+-        true => plane_alpha(cx, fb, c.color, texel)?,
+-        false => texel,
++    let texel = match (c.plane, c.ordered_plane) {
++        (true, Some(alpha)) => {
++            let byte = super::input::texel(cx, fb, alpha)?;
++            join_alpha(fb, texel, byte)?
++        }
++        (true, None) => plane_alpha(cx, fb, c.color, texel)?,
++        (false, _) => texel,
+     };
+     let x = match c.form.lanes {
+         4 => texel,
+@@ -487,6 +528,10 @@ fn plane_alpha(
+         ..ImageOperands::default()
+     };
+     let byte = fb.fetch(img, coord, &ops)?;
++    join_alpha(fb, texel, byte)
++}
++
++fn join_alpha(fb: &mut FunctionBuilder<'_>, texel: SValue, byte: SValue) -> BResult<SValue> {
+     let half = Form {
+         held: Held::Float(FloatFmt::Half),
+         lanes: 4,
+diff --git a/crates/metal2vulkan/src/pipeline/color_writes.rs b/crates/metal2vulkan/src/pipeline/color_writes.rs
+index b0442871f8940bf56406a778f6d67c915886fa72..ecb4aa5f818ada60dd6dfc268407e9101c986905 100644
+--- a/crates/metal2vulkan/src/pipeline/color_writes.rs
++++ b/crates/metal2vulkan/src/pipeline/color_writes.rs
+@@ -61,7 +61,6 @@ use crate::pipeline::lower_inputs::{
+ };
+ use crate::pipeline::rotated_blend::{inexact, rotated_blend, RotatedBlend};
+ use crate::pipeline::stage_io::IoRole;
+-use crate::pipeline::sym::PushField;
+ 
+ /// The color writes of a fragment function writing the attachments `written` (dual-source index
+ /// 0) of a pipeline whose color attachments are `colors` (alpha-to-coverage on where
+@@ -385,11 +384,11 @@ pub(crate) fn wanted_extended_unorm(
+     out
+ }
+ 
+-/// The color attachments the fragment stage `fragment` reads through the element pushed for them
+-/// (`PushField::FetchedColor`).
++/// The color attachments the fragment reads, whether through a pushed
++/// texture or a mandatory ordered input attachment.
+ fn fetched(fragment: &FunctionArtifact) -> impl Iterator<Item = u32> + '_ {
+-    (fragment.interface.push.fields.iter()).filter_map(|placed| match placed.field {
+-        PushField::FetchedColor { color, .. } => Some(color),
++    fragment.facts.iter().filter_map(|fact| match fact {
++        crate::pipeline::facts::RuntimeFact::FramebufferFetch { color } => Some(*color),
+         _ => None,
+     })
  }

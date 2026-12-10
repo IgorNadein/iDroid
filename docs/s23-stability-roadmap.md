@@ -448,3 +448,46 @@ issue remains open. Keep the candidate for testing; do not mark Home
 gesture fixed. Next distinguish system gesture routing/registry service
 capabilities from digitizer packet fields, using actual guest-side
 observations of the events. No private guest screenshots are committed.
+
+### CP2: ordered split-plane framebuffer fetch
+
+Retain the user-reported issues as acceptance tests for the next larger
+compatibility update, rather than changing direction on each report.
+Continue universal graphics compatibility first, then systematic
+correctness/stability/performance checks. Input and keyboard issues
+remain open; do not infer their resolution from GPU tests.
+
+Extend the ordered dynamic input-attachment backend beyond destination-over
+blending to explicit Metal framebuffer-fetch color inputs for
+RGB10A82PXR10. The runtime offers complete physical split pairs within
+its existing four-slot budget; only shader operations which actually
+read the pair declare input bindings. The compiler selects direct
+subpass reads only for single-sample, non-arrayed reads with both
+physical slots and the enabled local-read and ordered-access features.
+Use the existing XR decode and half-rounded alpha-plane reconstruction.
+A mandatory ordered read emits no pushed sampled color/plane word,
+so it does not enter the sampled feedback path. The runtime validates
+and transitions the actual views through its existing local-read
+contract. Unsupported view/usage combinations remain explicit
+refusals; the legacy sampled path remains for devices or descriptors
+without the required capabilities. Descriptor specialization counts
+framebuffer fetch facts rather than only push fields.
+
+Host tests: nine extended-target tests passed, including validation
+of the new generated SPIR-V, correct physical indices with a hole,
+missing-alpha and missing-feature fallback. Android ARM64 test
+executable built. On SM-S918B / Turnip, the new full-runtime
+synthetic shared-buffer test passed three cases (one draw, two draws,
+two overlapping instances within one draw), 192 pixels checked with
+the existing one-code tolerance and zero padding bits. The prior
+mixed ordinary/ordered blend test also passed (64 pixels). All
+buffer/block/command/event gauges returned to zero after each test.
+These are unvalidated device runs (no Vulkan validation layer);
+they are not an execution of the actual refused iOS shader. No
+claim that the luma_boost_lph failure or any visual bug is resolved.
+Compiler semantics 2426 -> 2427, runtime version 2598 -> 2599.
+The installed 6278993 APK is unchanged. Current tests built before
+the version-only bump; Android GPU release build and full guest
+regression remain pending. Next address StorageElement for split
+textures with real storage descriptors and encoding, preserving
+explicit refusals until both planes and their synchronization work.
