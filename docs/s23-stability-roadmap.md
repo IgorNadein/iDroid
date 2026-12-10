@@ -724,3 +724,25 @@ the existing mixed ordered IOSurface test, even with noubwc (0/3 each,
 yet. Next isolate that regression by comparing actual device capability
 and render/attachment paths; retain both old and new driver gates.
 No APK installation or app-UID validation of the new driver (ADB offline).
+
+### CP2: preserve ordered attachment contents on input-slot changes
+
+The six-draw mixed IOSurface regression turned out to hide a stale
+destination read on old Turnip as well. Prefixes 2, 3 and 5 failed on
+both versions; the final prefix passed only on 26.0.6 before the fix.
+Corrected prepare_local_inputs: an input-mask change after drawing
+must preserve attachment stores across an explicitly synchronized
+rendering boundary even if the images already have GENERAL layout.
+No extra boundaries between consecutive ordered draws. The exact
+driver-internal cause is not yet isolated; this is a capability-path
+correction, not a device-specific workaround.
+
+Android ARM64 build passed. Permanent test now verifies every prefix
+(384 pixels) and 0/1/1/2/3/3 rendering interruptions; original
+framebuffer fetch (192 pixels) retained. Five complete ordered suites
+passed on each of 26.0.6 and 26.3.2 with active Vulkan validation,
+no layer messages, no UBWC override. New driver storage regression
+also passed all 32 cases. The Termux mixed-render gate is satisfied;
+app UID / guest gates still required before promoting the new driver.
+Wireless ADB remains offline. Production storage binding and
+synchronization still pending; no APK replaced.

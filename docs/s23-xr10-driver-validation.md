@@ -138,3 +138,50 @@ timestamp opt-in is still required by the runtime tests. No real guest
 shader or performance fix is asserted. Logs retained locally under
 ~/Dev/idroid-test/split-storage/{transfer-src-v5,mapping-v6,raw-asymmetric,
 raw-variants,raw-copy-variants,driver-ab,mesa2632-runtime,ordered-driver-ab}.
+
+## Follow-up: mixed rendering regression corrected in the runtime
+
+The earlier final-six-draw test did not expose a latent issue on
+26.0.6. A prefix diagnostic checked every prefix of the same ordinary /
+ordered / ordered / ordinary / ordered / ordered sequence. Both driver
+versions selected local_read=true, ordered_color=true, feedback_loop=true;
+both planes were in place, with 256/64-byte pitches and 0/2048 offsets.
+
+Before the fix, prefixes 2, 3 and 5 failed identically on both drivers;
+1 and 4 passed on both. Prefix 6 passed on 26.0.6 and failed on 26.3.2.
+Pixel 0 after two draws was ([516,316,1023],207) instead of
+([412,802,1023],112), consistent with blending over the original clear
+rather than the ordinary draw. Thus the earlier distinction is not a
+26.3.2-only regression.
+
+The runtime's prepare_local_inputs used to return when no image layout
+barrier was needed, even after draws in a rendering instance. Changing
+the physical input slot set on GENERAL-home surface images now ends
+the rendering, records the existing full command memory dependency
+(and any necessary image barriers), and resumes with LOAD. Consecutive
+draws with the same input mask remain inside one rendering instance and
+use rasterization-order attachment access. No driver identity check,
+compression override or numerical tolerance change. The explicit
+rendering boundary is a conservative correctness choice for this mode
+switch; the precise driver internal reason for the earlier stale read
+was not established. The Vulkan specification's automatic ordering
+includes preceding fragments, so do not claim that skipping the boundary
+was necessarily an application VUID violation.
+
+After the fix the independent prefix invocations passed 6/6 on each
+driver. The permanent mixed test now checks all six prefixes by default,
+384 pixels per device, and exact rendering-interruption counts
+0/1/1/2/3/3. The existing framebuffer-fetch test still checks 192
+pixels including multiple fragments per draw. On each driver, five
+complete suites of the two tests passed under active validation with
+synchronization validation requested; no layer messages. The new
+driver also passed all four translated/clear-only storage tests (32
+cases), without TU_DEBUG. Tests continue using the uncalibrated
+timestamp opt-in.
+
+The mixed-render gate for 26.3.2 is now passed in Termux. App-private
+dependency staging, app UID and guest integration tests still pending;
+do not claim a production driver upgrade or complete iOS rendering.
+Existing installed APK and driver untouched. No production split storage
+activation yet. Logs: mixed-prefix-v1-logs, mixed-prefix-v2-logs,
+mixed-prefix-v3-logs and mixed-prefix-v3-stress.
