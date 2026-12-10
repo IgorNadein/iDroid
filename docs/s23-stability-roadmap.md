@@ -591,3 +591,47 @@ pair; then integrate actual texture creation and synchronization.
 Shared/IOSurface write paths, heap alias transitions and views remain
 pending. In particular sampled feedback for a GENERAL-home alpha
 image cannot be assumed to have its former feedback layout.
+
+### CP2: split-plane storage phase 3 — explicit AIR write lowering
+
+Added an explicit per-function split_storage_writes slot projection,
+separate from the existing raw packed extended_range variants. The
+function compile key includes the marked slots. No runtime variant
+selection supplies this input yet. The initial lowering accepts only
+static write-only float4/half4 2D single-sample, non-arrayed level-zero
+writes, with the storage bank and formatless-write capability enabled.
+Incompatible storage choices, raw extended-range variants, non-write
+texture operations, read_write access and device-coherent writes are
+refused. No claim is made for dynamic resource handles or mip views.
+
+The translator declares the formatless float storage image array for
+alpha separately from the sampled second-plane array and links it at
+set 2 binding 1. Its element is the same resource ID index as RGB.
+The existing ExtendedRange::Planes write-code arithmetic performs
+NaN cleanup, clamping, scale and rounding. Color codes are converted to
+UNORM values over 1023, with zero padding, and alpha code over 255 is
+written through the separate storage view. The non-null resource test
+precedes the alpha access. A coordinate must fit both image extents
+before either store. This is not a two-image atomic write; visibility
+and synchronization must be handled by the runtime.
+
+Host tests: two dedicated tests passed, including SPIR-V link and
+validation for float and half writes, unchanged ordinary shader
+descriptor declarations, insufficient-budget and raw-variant refusal,
+and read_write refusal. CPU SPIR-V interpreter checked a 32x32 grid
+against ExtendedRange::write_code for finite float inputs, with a
+normal pair, an alpha image one column narrower, and a null resource.
+No writes outside the pair; no writes to the original target when
+the resource is null. The interpreter checks encoded values and
+guards, not actual Vulkan format conversion or shader execution
+on Adreno. All 52 linker tests and the function-key test passed.
+Android ARM64 runtime test executable compiled. Compiler semantics
+2428 -> 2429 (version-only bump after tests).
+
+Next execute the actual translated write shader on the device with
+real paired views and reference readback, then connect production
+texture planning, specialization, binding checks, and synchronization.
+Do not lift StorageElement refusals until those are proven.
+Shared/IOSurface and feedback layouts remain open. No new APK
+installed; the user bug reports remain the next large-update
+acceptance tests.

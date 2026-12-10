@@ -1556,7 +1556,7 @@ index 2d286c1820a8912805071ac43faca0bba86f0892..0f4461c06c98f6a53fc6465f9b092380
 +    assert!(pipe.graphics.color_attachments[2].is_some());
 +}
 diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
-index d7e51033c8ddd41330ad71dea4641ce2750312bc..a71e8821467868ba6f417c00a4f350a700437702 100644
+index d7e51033c8ddd41330ad71dea4641ce2750312bc..f1605ade82573e3ca47326a62a217fe4f65f2835 100644
 --- a/crates/metal2vulkan/src/cache/mod.rs
 +++ b/crates/metal2vulkan/src/cache/mod.rs
 @@ -60,7 +60,7 @@ mod tests;
@@ -1564,7 +1564,7 @@ index d7e51033c8ddd41330ad71dea4641ce2750312bc..a71e8821467868ba6f417c00a4f350a7
  /// [`ARTIFACT_FORMAT_VERSION`]. The commit that bumps it says what changed; this comment keeps no
  /// history.
 -pub const SEMANTICS_VERSION: u32 = 2423;
-+pub const SEMANTICS_VERSION: u32 = 2428;
++pub const SEMANTICS_VERSION: u32 = 2429;
  
  /// The byte-layout version of encoded artifacts (`CompiledFunction::to_bytes` and the
  /// [`PipelineArtifact`] encodings). Every encoded artifact carries it, and a decode under another
@@ -3606,3 +3606,370 @@ index 47268a5bb07d76ff5cb27863a017af08e50b59a1..602572d557df20360be685c911adb8e5
      /// `pipeline::SECOND_PLANE_SET`): the second planes of the textures whose format Metal holds
      /// in two planes, each at its texture's index, where the device holds the array
      /// (`DeviceProfile::second_planes`).
+diff --git a/crates/metal2vulkan/src/lower/texture/emit.rs b/crates/metal2vulkan/src/lower/texture/emit.rs
+index d6adb567f1905fc7349fae34ba7e7b3b039df9ad..9dbbca5674b98b07bc8637fb0c9963cde88c3983 100644
+--- a/crates/metal2vulkan/src/lower/texture/emit.rs
++++ b/crates/metal2vulkan/src/lower/texture/emit.rs
+@@ -1860,6 +1860,48 @@ fn write(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>, w: &Write) -> BResul
+     };
+     let coord = volume.map_or(coord, |(at, _)| at);
+     let v = cx.operand(fb, w.value)?;
++    if w.split_storage {
++        let ImageRef::Slot(index) = w.image else {
++            return Err(cx.fail("split storage write without a static slot"));
++        };
++        let (element, _) = identity_id(cx, fb, index)?;
++        let zero = u32s(fb, 1, 0)?;
++        let present = fb.binary(BinOp::INotEqual, element, zero)?;
++        // Both views are accessed only for a live slot; guard both extents
++        // before either store, including on devices with robust image access.
++        let then: ArmFn<'_, EmitCx<'_>> = Box::new(move |fb, cx| {
++            let alpha = super::planes::storage_image(cx, fb, index)?;
++            let mut inb = present;
++            for image in [img, alpha] {
++                let size = fb.query(ImageQuery::Size, image)?;
++                let lt = fb.binary(BinOp::ULessThan, coord, size)?;
++                let all = fb.unary(UnOp::All, lt)?;
++                inb = fb.binary(BinOp::LogicalAnd, inb, all)?;
++            }
++            let codes = crate::lower::arith::extended_range::write_codes(
++                fb, crate::metal::format::ExtendedRange::Planes { srgb: false }, v)?;
++            let float = f32_ty(fb)?;
++            let float_ty = vec(fb, float, 4)?;
++            let codes = fb.convert(ConvOp::ConvertUToF, codes, float_ty)?;
++            let zero = f32s(fb, 4, 0.)?;
++            let rgb = fb.vector_shuffle(codes, zero, &[0,1,2,4])?;
++            let rgb_scale = f32s(fb, 4, 1023.)?;
++            let rgb = fb.binary(BinOp::FDiv, rgb, rgb_scale)?;
++            let a = fb.vector_shuffle(codes, codes, &[3,3,3,3])?;
++            let a_scale = f32s(fb, 4, 255.)?;
++            let a = fb.binary(BinOp::FDiv, a, a_scale)?;
++            let mem = texel_memory(cx, fb, &w.image, w.coherent)?;
++            let store: ArmFn<'_, ()> = Box::new(move |fb, _| {
++                fb.write(img, coord, rgb, &ImageOperands::default(), mem)?;
++                fb.write(alpha, coord, a, &ImageOperands::default(), mem)?;
++                Ok(ArmEnd::FallThrough(Vec::new()))
++            });
++            fb.if_(&mut (), inb, store, None)?;
++            Ok(ArmEnd::FallThrough(Vec::new()))
++        });
++        fb.if_(cx, present, then, None)?;
++        return Ok(());
++    }
+     // An extended-range texel's raw code, encoded as Metal writes it.
+     let texel = match w.extended {
+         Some(form) => crate::lower::arith::extended_range::encode(fb, form, v)?,
+diff --git a/crates/metal2vulkan/src/lower/texture/mod.rs b/crates/metal2vulkan/src/lower/texture/mod.rs
+index cb69d09e7235848f934ee9c5fdf731b4eff753d6..91111aae8b75910dc6a51bfc12a25f4ea5197fde 100644
+--- a/crates/metal2vulkan/src/lower/texture/mod.rs
++++ b/crates/metal2vulkan/src/lower/texture/mod.rs
+@@ -434,6 +434,8 @@ pub struct Write {
+     /// The slot's variant binds a texture of this extended-range format: the write encodes the
+     /// raw texel ([`extended_range::encode`](crate::lower::arith::extended_range::encode)).
+     pub extended: Option<crate::metal::format::ExtendedRange>,
++    /// Write to the two real formatless XR10 storage images.
++    pub split_storage: bool,
+     /// The slot's storage class ([`storage_class`]): a converting one moves or encodes the
+     /// written channels (`RotateArgb`'s rotation, `SrgbEncode`'s codes).
+     pub class: StorageImageClass,
+@@ -811,6 +813,7 @@ impl TextureStrategy {
+ pub struct TexturePlan {
+     /// Every texture slot the function uses, by slot index.
+     pub slots: BTreeMap<u32, SlotPlan>,
++    pub split_storage: BTreeSet<u32>,
+     /// The texture slots a fragment function reads only at the fragment's own pixel that it
+     /// reads in place where its resource ID's low word says so (`LoweringInputs::input_attachments`,
+     /// `fragment::input`), by slot index: the colors whose input attachments the word may name,
+@@ -873,6 +876,7 @@ pub struct Declared {
+     /// The second-plane array, where the function reads a texture held as its planes
+     /// (`planes::declare`).
+     pub planes: Option<GlobalId>,
++    pub storage_planes: Option<GlobalId>,
+     /// The arrays and routines of the texture buffers held as words (`words`).
+     pub words: words::WordsDecl,
+     /// The input attachment of each color the function reads in place, by color
+@@ -922,6 +926,9 @@ pub fn declare(
+     {
+         d.planes = Some(planes::declare(mb, plan.stage)?);
+     }
++    if !plan.families.texture.split_storage.is_empty() {
++        d.storage_planes = Some(planes::declare_storage(mb, plan.stage)?);
++    }
+     // And each sampled slot's class (`sampler::IdentitySampling`), which no read declares.
+     for i in plan.families.sampler.identity.values() {
+         if let std::collections::btree_map::Entry::Vacant(e) = d.heap.entry(i.class) {
+@@ -1777,6 +1784,14 @@ fn select_image(
+         }
+         _ => None,
+     };
++    if let ImageRef::Slot(index) = image {
++        if cx.inputs.split_storage_writes.contains(&slot_of(cx, index)?.slot)
++            && !matches!(t.op, TexOp::Write)
++        {
++            // The first variant has no storage reads, atomics or queries.
++            return Err(refuse());
++        }
++    }
+     observe(cx, image, shape, texel.map(|(_, c)| c))?;
+     if let Some(form) = extended_range(cx, image)? {
+         // Metal binds an extended-range texture only to a `float` or `half` parameter; a read or
+@@ -1815,6 +1830,9 @@ fn device_coherent(
+             Ok(TextureStrategy::Read(r))
+         }
+         TextureStrategy::Write(mut w) => {
++            if w.split_storage {
++                return Err(refuse());
++            }
+             w.coherent = Some(coherence);
+             Ok(TextureStrategy::Write(w))
+         }
+@@ -2237,6 +2255,25 @@ fn select_write(
+     let guard = slot::write_guard(cx, shape.dim == ImageDim::Buffer);
+     let extended = extended_range(cx, image)?;
+     let class = storage_class(cx, image)?;
++    let split_storage = if let ImageRef::Slot(index) = image {
++        let s = slot_of(cx, index)?;
++        if cx.inputs.split_storage_writes.contains(&s.slot) {
++            if s.access != AbiAccess::Write || shape.dim != ImageDim::D2
++                || shape.array || shape.ms || level.is_some() || texel.lanes != 4
++                || !matches!(texel.conv, TexelConv::F16 | TexelConv::F32)
++                || extended.is_some() || class != StorageImageClass::Identity
++                || cx.inputs.storage_images.contains_key(&s.slot)
++                || cx.inputs.srgb_storage.contains(&s.slot)
++                || !cx.profile.second_plane_storage()
++                || !cx.profile.fields().images.storage_write_without_format
++            {
++                return Err(refuse());
++            }
++            cx.families.texture.split_storage.insert(index);
++            cx.families.arith.converts(crate::metal::format::ExtendedRange::Planes { srgb: false });
++            true
++        } else { false }
++    } else { false };
+     let half_up = mode_rounded_write(cx, image, (texel, extended.is_some()))?;
+     // A constant texel none of whose lanes is a NaN stores none, whatever the device's encoding.
+     let nans = !holds_no_nan(cx, value);
+@@ -2263,6 +2300,7 @@ fn select_write(
+         texel,
+         guard,
+         extended,
++        split_storage,
+         class,
+         saturate,
+         half_up,
+diff --git a/crates/metal2vulkan/src/lower/texture/planes.rs b/crates/metal2vulkan/src/lower/texture/planes.rs
+index 134bf8b2ac9dc5b474f9fe5f5592740b6f73bdd8..39302ee9d05dbd98f868847d4791f766ed31c760 100644
+--- a/crates/metal2vulkan/src/lower/texture/planes.rs
++++ b/crates/metal2vulkan/src/lower/texture/planes.rs
+@@ -195,6 +195,34 @@ pub(crate) fn declare(mb: &mut ModuleBuilder, stage: Stage) -> BResult<GlobalId>
+     )
+ }
+ 
++pub(crate) const STORAGE_PLANE_CLASS: ImageHandleClass = ImageHandleClass {
++    access: ImageAccess::Storage,
++    format: StorageFormatClass::Unknown,
++    ..PLANE_CLASS
++};
++
++pub(crate) fn declare_storage(mb: &mut ModuleBuilder, stage: Stage) -> BResult<GlobalId> {
++    let mut decl = crate::lower::fragment::texture_decl(STORAGE_PLANE_CLASS);
++    decl.usage = crate::spirv::ir::ImageUsage::Storage;
++    let ty = decl.declare(mb)?;
++    let array = mb.ty(SType::RuntimeArray { elem: ty, stride: None })?;
++    mb.resource(ResourceSlot {
++        stage,
++        kind: ResourceKind::Heap(HandleClass::SecondPlane(STORAGE_PLANE_CLASS)),
++        index: 0,
++    }, StorageClass::UniformConstant, array)
++}
++
++pub(crate) fn storage_image(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>, index: u32) -> BResult<SValue> {
++    let Some(global) = cx.decl.families.texture.storage_planes else {
++        return Err(cx.fail("split storage plane not declared"));
++    };
++    let (element, _) = super::emit::identity_id(cx, fb, index)?;
++    let base = fb.module().global_value(global)?;
++    let p = fb.access_chain(base, &[element])?;
++    fb.load(p, MemAccess::default())
++}
++
+ fn u32_ty(fb: &mut FunctionBuilder<'_>) -> BResult<crate::spirv::ids::TypeId> {
+     fb.module().ty(SType::Int {
+         width: 32,
+diff --git a/crates/metal2vulkan/src/pipeline/compile/key.rs b/crates/metal2vulkan/src/pipeline/compile/key.rs
+index dcf8d5c1df6d44225caba03355b69ebe15e0a2fd..85cf4b2850c8f6ba68395bd82a8f4729829c5cf4 100644
+--- a/crates/metal2vulkan/src/pipeline/compile/key.rs
++++ b/crates/metal2vulkan/src/pipeline/compile/key.rs
+@@ -226,6 +226,10 @@ pub fn function_key(
+             .bytes(format!("{:?}", inputs.srgb_storage).as_bytes());
+     }
+     // Appended only when set, as `signed_color_attachments`.
++    if !inputs.split_storage_writes.is_empty() {
++        h.bytes(b"split-storage-writes")
++            .bytes(format!("{:?}", inputs.split_storage_writes).as_bytes());
++    }
+     if !inputs.extended_range.is_empty() {
+         h.bytes(b"extended-range")
+             .bytes(format!("{:?}", inputs.extended_range).as_bytes());
+diff --git a/crates/metal2vulkan/src/pipeline/compile/tests.rs b/crates/metal2vulkan/src/pipeline/compile/tests.rs
+index 8c376be300bd5d238f6314e1ad13df521cd86277..4cadcdafd4b5d9bc17083303beee4d8054e0bffd 100644
+--- a/crates/metal2vulkan/src/pipeline/compile/tests.rs
++++ b/crates/metal2vulkan/src/pipeline/compile/tests.rs
+@@ -500,6 +500,18 @@ fn function_keys_cover_their_inputs() {
+     let mut emulated = LoweringInputs::new();
+     emulated.emulated_simdgroups = true;
+     assert_ne!(with_true, a.function_compile_key(&fd, &emulated));
++    // A split storage slot is a distinct variant, including its slot index.
++    let split = |index| {
++        let mut i = LoweringInputs::new();
++        i.split_storage_writes.insert(crate::pipeline::sym::SlotRef {
++            stage: crate::pipeline::sym::Stage::Kernel,
++            class: crate::pipeline::sym::SlotClass::Texture,
++            index,
++        });
++        a.function_compile_key(&fd, &i)
++    };
++    assert_ne!(with_true, split(0));
++    assert_ne!(split(0), split(1));
+     // So are the signed-integer color attachments, by attachment.
+     let signed = |a_: &[u32]| {
+         let mut i = LoweringInputs::new();
+@@ -690,6 +702,7 @@ fn the_inputs_encoding_is_the_earlier_derived_debug() {
+                 .replace(", extended_unorm_colors: {}", "")
+                 .replace(", chroma_pairs: {}", "")
+                 .replace(", chroma_handles: false", "")
++                .replace(", split_storage_writes: {}", "")
+                 .replace(", two_plane_slots: {}", "")
+                 .replace(", two_plane_handles: false", "")
+                 .replace(", input_attachments: {}", ""),
+diff --git a/crates/metal2vulkan/src/pipeline/lower_inputs.rs b/crates/metal2vulkan/src/pipeline/lower_inputs.rs
+index b1d7e69ebbda4ed104f60be6a604b24c85480bf5..6d144a189b9fb70a5f39b3c3a61127c69ec899d5 100644
+--- a/crates/metal2vulkan/src/pipeline/lower_inputs.rs
++++ b/crates/metal2vulkan/src/pipeline/lower_inputs.rs
+@@ -30,6 +30,11 @@ pub struct LoweringInputs {
+     /// The representation chosen for each storage texture slot whose format is a variant.
+     #[cfg_attr(feature = "serde", serde(with = "crate::pipeline::serde_pairs"))]
+     pub storage_images: BTreeMap<SlotRef, StorageImageChoice>,
++    /// Explicit variant for write-only RGB10A8_2P_XR10 2D slots backed by
++    /// two formatless storage images with the same resource ID. Consumers
++    /// must supply both views; this is not the raw packed extended_range path.
++    #[cfg_attr(feature = "serde", serde(default))]
++    pub split_storage_writes: BTreeSet<SlotRef>,
+     /// A kernel's simdgroups run in the emulated tier whatever tier the profile's subgroups give
+     /// them (`VariantKey::emulated_simdgroups`): the variant a dispatch with a partial simdgroup
+     /// runs on. A kernel compiled under it depends on `RuntimeFact::EmulatedSimdgroups`. Only a
+diff --git a/crates/metal2vulkan/src/tests/engine_extended_range.rs b/crates/metal2vulkan/src/tests/engine_extended_range.rs
+index d5e80b66a3f53ef96e97807b8b9383c8e61df177..873ab45385cbe79db09946f62b1a2c5a5989d385 100644
+--- a/crates/metal2vulkan/src/tests/engine_extended_range.rs
++++ b/crates/metal2vulkan/src/tests/engine_extended_range.rs
+@@ -391,3 +391,110 @@ fn half_value(bits: u16) -> f32 {
+     };
+     (sign * magnitude) as f32
+ }
++
++
++#[test]
++fn split_xr_storage_write_declares_both_formatless_images() {
++    use crate::pipeline::sym::{HandleClass, ImageAccess, StorageFormatClass};
++    for half in [false,true] {
++        let Some(bc) = assemble("split storage", &kernel(Source::ReadWrite,half,0)) else { return };
++        let p = profile("lavapipe").expect("profile");
++        assert!(p.second_plane_storage());
++        let mut inputs = LowerInputs::new();
++        inputs.split_storage_writes.insert(TARGET);
++        let a = validate_entry(&bc,"k",&inputs,&p,"split XR storage");
++        let storage: Vec<_> = a.interface.descriptors.iter().filter_map(|d| {
++            match d.slot.kind {
++                ResourceKind::Heap(HandleClass::SecondPlane(c)) => Some(c),
++                _ => None,
++            }
++        }).collect();
++        assert_eq!(storage.len(),1);
++        assert_eq!(storage[0].access,ImageAccess::Storage);
++        assert_eq!(storage[0].format,StorageFormatClass::Unknown);
++        let plain = validate_entry(&bc,"k",&LowerInputs::new(),&p,"ordinary storage");
++        assert!(!plain.interface.descriptors.iter().any(|d|
++            matches!(d.slot.kind,ResourceKind::Heap(HandleClass::SecondPlane(_)))));
++        let mut insufficient = p.clone();
++        insufficient.edit(|f| f.limits.max_per_stage_descriptor_update_after_bind_storage_images = 196_608);
++        let compile = |p: &crate::device::DeviceProfile, inputs: &LowerInputs| compile_bitcode(
++            &bc,EntryRef::Name("k"),&FunctionConstantValues::defaults(),p,inputs,&mut meter(),SPIRV_WORDS);
++        assert!(compile(&insufficient,&inputs).is_err());
++        let mut read_write = LowerInputs::new();
++        read_write.split_storage_writes.insert(SOURCE);
++        assert!(compile(&p,&read_write).is_err());
++        inputs.extended_range.insert(TARGET,ExtendedRange::Planes{srgb:false});
++        assert!(compile(&p,&inputs).is_err());
++    }
++}
++
++
++#[test]
++fn split_xr_storage_writes_match_reference_and_guard_both_planes() {
++    use crate::pipeline::sym::{HandleClass, ImageAccess, ImageDim, ImageHandleClass, SampledType, StorageFormatClass};
++    let Some(bc) = assemble("split storage reference", &kernel(Source::ReadWrite,false,0)) else { return };
++    let p = profile("lavapipe").expect("profile");
++    let mut inputs = LowerInputs::new();
++    inputs.split_storage_writes.insert(TARGET);
++    let (plan, module) = typed_module_with(&bc,"k",&p,&inputs).expect("split storage module");
++    let form = ExtendedRange::Planes { srgb:false };
++    let value = |n: u32| -> [f32;4] {
++        let v = |k| (k as f32 - 128.) / 128.;
++        [v(n%257),v((n*3)%257),v((n*7)%257),(n%193) as f32/128.-0.25]
++    };
++    let source = image(0, |n| value(n).map(f32::to_bits));
++    let sentinel = [0x3e800000;4];
++    let dest = image(1, |_| sentinel);
++    let placed = identity_harness::place(&plan,&[source,dest]);
++    let element = placed.base[&1];
++    let slot = ResourceSlot {
++        stage:Stage::Kernel,
++        kind:ResourceKind::Heap(HandleClass::SecondPlane(ImageHandleClass{
++            dim:ImageDim::D2,arrayed:false,multisampled:false,sampled_type:SampledType::Float,
++            depth_compare:false,access:ImageAccess::Storage,format:StorageFormatClass::Unknown
++        })),
++        index:0
++    };
++    // Intentionally shrink the alpha plane. Both stores must be discarded
++    // for coordinates outside it, even when inside RGB's extent.
++    for (width, null) in [(SIDE,false),(SIDE-1,false),(SIDE,true)] {
++        let mut images=placed.images.clone();
++        for e in 0..=element {
++            let mut plane=Image::new(slot,[width,SIDE,1],1,1,1).at_element(e);
++            plane.texels.fill(sentinel);
++            images.push(plane);
++        }
++        let mut ids=placed.ids(Stage::Kernel,|i| identity_harness::word(
++            if i==0 {PixelFormat::RGBA32Float} else {PixelFormat::RGB10A82PXR10}));
++        if null { ids.insert(TARGET,0); }
++        let res=identity_harness::bind(&module,resources(&plan,16,&[]),&ids);
++        let cfg=Config{workgroups:[SIDE,SIDE,1],..Config::default()};
++        let (_,result)=run_with_images(&module,&cfg,res,images).expect("interpreter");
++        let rgb=result.iter().find(|i|i.slot==identity_harness::texture_slot(&plan,1)&&i.element==element).expect("RGB");
++        let alpha=result.iter().find(|i|i.slot==slot&&i.element==element).expect("alpha");
++        for y in 0..SIDE {
++            for x in 0..SIDE {
++                let n=y*SIDE+x;
++                let r=rgb.texels[n as usize];
++                if null || x>=width {
++                    assert_eq!(r,sentinel,"guard at {x},{y}");
++                } else {
++                    let v=value(n);
++                    for c in 0..3 {
++                        let code=(f32::from_bits(r[c])*1023.).round() as u32;
++                        assert_eq!(code,form.write_code(v[c],false).unwrap(),"RGB {n}/{c}");
++                    }
++                    assert_eq!(r[3],0,"padding");
++                }
++                if x<width {
++                    let a=alpha.texels[(y*width+x) as usize];
++                    if null { assert_eq!(a,sentinel); }
++                    else {
++                        let code=(f32::from_bits(a[0])*255.).round() as u32;
++                        assert_eq!(code,form.write_code(value(n)[3],true).unwrap(),"alpha {n}");
++                    }
++                }
++            }
++        }
++    }
++}
