@@ -145,6 +145,12 @@ final class Gpu {
         env.remove("VK_DRIVER_FILES");
         env.remove("VK_ICD_FILENAMES");
         env.remove("M2V_ALLOW_UNCALIBRATED_GPU");
+        // Experimental XR10 Shared surface writes. Retain the conservative
+        // allocation/dispatch refusals and a local opt-out for this test build.
+        env.remove("M2V_ENABLE_XR10_SURFACE_STORAGE");
+        if (!new File(dir.getParentFile(), "no-xr10-storage").exists()) {
+            env.put("M2V_ENABLE_XR10_SURFACE_STORAGE", "1");
+        }
         if (loader != null) {
             env.put("IDROID_VULKAN_LOADER", loader.getAbsolutePath());
             env.put("VK_DRIVER_FILES", manifest.getAbsolutePath());

@@ -1186,3 +1186,39 @@ Remaining: actual guest IOSurface / paired compute bridge proof,
 compression fault in Turnip, app UID repeat of final bridge and
 production activation. No global compression override, APK update
 or installed-driver change.
+
+### Local S23 test APK 0.1-s23-test2 (version code 2)
+
+User approved installation of a local test update before all CP2/CP4
+gates close. Public Buffer::new_ycbcr_texture can now select the
+qualified paired XR10 storage allocation only for exact ShaderRead
+| ShaderWrite usage and explicit M2V_ENABLE_XR10_SURFACE_STORAGE=1.
+The existing checked runtime-owned Shared memory, disjoint spans,
+shape, index and format-feature conditions remain mandatory.
+Private paired allocation remains test-only, direct external-memory
+imports and Managed copies remain refused, and other dispatch/
+render/view restrictions remain intact. The Android GPU host
+environment sets the opt-in for this local test build; a file
+no-xr10-storage beside the gpu directory disables it on next boot.
+The test filter exercised the actual public allocation entry point
+with the opt-in on Turnip 26.0.6: four tests passed, including both
+float/half paths, exact copy counts and alias tests; validation had
+no reported errors. This does not constitute a live guest shader test.
+
+Rebuilt Android kernel, GPU library, compiler helper and host;
+reused the existing wire-3 guest bundle, audio and installer assets.
+The existing Turnip package (26.0.6) was retained byte-identical
+(all 21 libraries); 26.3.2 remains experimental. Signed APK
+verified against the previous signing certificate and ZIP checked.
+Local APK SHA-256:
+91ee51527c88e3b37053f64fba96c0b105aa6ffb7bac965b31a3c48ab55eee10.
+Previous APK preserved in build/apk-backups/idroid-before-7e3877e.apk
+(SHA-256 e32d5dbea37f78ede683d6fb37751a924f05cb549521c40472dce1df58e68036).
+ADB install -r succeeded on SM-S918B at 22:39:52 local time,
+2026-12-10; package manager reports version code 2 and
+0.1-s23-test2. Same app UID and existing files/root directory
+confirmed before and after. No uninstall, data clear, or guest
+file overwrite performed during installation. Existing guest
+launch, actual shader coverage, interface and performance are
+awaiting user testing. This is not a public release or a claim that
+compression artifacts are fixed.
