@@ -228,3 +228,20 @@ unset and use active validation:
 Compare all 64 configurations, not only the reported compression flags.
 Disabling compression is for diagnostic use, not a production policy.
 The staged 26.3.2 result and failures are recorded in the roadmap.
+
+### Shader-free patterned transfer matrix
+
+All clear/transfer-only modes now avoid creating shaders and pipelines.
+The new modes use changing exact colors and poison the readback
+before every submission. Run the entire matrix (including two
+readback paths from the same image) with a selected trusted ICD:
+
+    VK_DRIVER_FILES=/path/to/icd.json VK_LAYER_PATH=/path/to/layers \
+      gpu/tests/split-storage/stress-pattern-transfer.sh ./probe ./pattern-logs 6
+
+No SPIR-V module is required for these modes. The runner requests
+validation, keeps every log and returns nonzero on any failed or
+skipped mode. Single-plane and linear-readback passes are not a
+driver qualification: both also failed on 26.3.2 in the final
+matrix. RGB-only disabled compression is diagnostic, not a
+production setting. See the roadmap for the final interleaved A/B.

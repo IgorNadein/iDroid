@@ -1067,3 +1067,61 @@ qualification are needed before enabling split storage or choosing
 a release driver. Logs and test package: turnip2632-test on phone.
 ADB remains unavailable, imported/actual guest memory is untested.
 Installed APK, packages and global settings unchanged.
+
+### CP2/CP4: shader-free patterned transfer and readback diagnosis
+
+The independent Vulkan probe now creates no shader module, compute
+pipeline or descriptors in clear/transfer-only modes. In the new
+patterned modes, 15 different exact packed colors cycle through 64
+image-pair allocations (31/32 wide, height 16). The host poisons
+the entire readback range with 0x5a before each submission; the
+comparison reports per-plane mismatches, actual/expected values and
+remaining poison. The upload case uses disjoint host source and
+readback ranges in the same coherent buffer, and writes via
+vkCmdCopyBufferToImage instead of vkCmdClearColorImage.
+Other modes allocate just RGB, separate clear/transition from
+readback with a completed submission boundary, copy into host-visible
+linear images instead of a buffer (map using reported row pitches),
+or read the same images by both paths and check each against the
+reference. An additional mode requests disabled compression only
+for RGB via the previously qualified diagnostic extension.
+
+SM-S918B, staged Turnip 26.3.2, active Khronos validation, sync
+validation requested, no process-wide compression override:
+- v1 six runs each: clear pair 5/6, single RGB clear 6/6,
+  upload pair 0/6, separate submissions 3/6. Wrong RGB values
+  included zero instead of the expected nonzero packed word.
+  Alpha matched; none of the mismatching positions retained
+  host readback poison. This rules out simply leaving those
+  destination bytes untouched, not all other transfer faults.
+- v2: initial plus four interleaved runs of single RGB upload,
+  upload with linear readback and RGB-only uncompressed upload all
+  passed (5/5 each). Ordinary paired upload also passed the
+  four interleaved runs, despite the v1 failures.
+- v3: paired upload 3/4; one run failed with 43 bad RGB pixels.
+  Dual read passed 4/4; both paths agreed and matched reference.
+  Final interleaved eight-mode matrix passed six modes but failed
+  single RGB upload (512 bad pixels) and linear readback
+  (5952 bad RGB pixels). Thus neither eliminating alpha nor reading
+  via a linear image reliably avoids the problem.
+- Final v3 A/B, six alternating paired-upload runs per mode on
+  the same executable: default compression 0/6 passed (2226,
+  1808, 512, 1481, 2553, 6112 RGB mismatches); per-image disabled
+  RGB compression 6/6 passed. No alpha mismatches, poison left
+  or validation messages reported. The compression query confirmed
+  disabled on every selected RGB image. This strengthens the
+  evidence for a compression-related fault; it does not identify
+  the internal driver bug or a production solution.
+
+Ordinary compute regression (v2) passed all four configurations;
+legacy clear (v3) passed all 64. New stress-pattern-transfer.sh
+runs the eight diagnostic modes interleaved, checks active validation
+and full results including dual-read counts, retains logs and exits
+nonzero for failures or skips. Verified on the final matrix.
+Logs in turnip2632-test on the phone (pattern-*, matrix-v*, final-ab-*,
+final-pattern-matrix). Build ARM64 probe passed. No runtime policy,
+driver installation or APK change. Next: driver-side analysis of
+the compressed RGB transfer path (including upload, metadata and
+readback) rather than adopting single-plane or linear readback as
+a workaround. Actual guest memory and app-UID qualification are
+still blocked by unavailable ADB.
