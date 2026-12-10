@@ -218,3 +218,19 @@ prove compositor stability. The automated test also encountered an unrelated
 MobileInstallationHelperService credential-restoration abort; distinguish
 that process from backboardd when assessing the UI. No guest shader binary
 or captured descriptor record is published.
+
+### Local Turnip 26.3.2 candidate
+
+The newer candidate is staged independently in build/turnip-26.3.2
+(21 private libraries, generic loader 1.4.352). Audit an existing
+package without patchelf:
+
+    python3 scripts/stage-turnip.py --verify build/turnip-26.3.2
+
+The build script performs this check before replacing the previous
+APK output. Both private packages passed the ELF closure audit.
+The new candidate passes explicit-loader surface tests and existing
+host/C harness smoke under Termux, but an intermittent RGB transfer
+defect is reproduced even without runtime/guest code. It is not yet
+qualified for app deployment; see the stability roadmap. Driver
+sources/notices must be handled before redistribution.

@@ -200,3 +200,31 @@ A whole-buffer-span negative control produced 21 instead of 17
 copies in both mixed modes. See the roadmap for the intermittent
 old and new driver readback failures; successful surface cases do
 not independently qualify all GPU transfer paths.
+
+### Explicit private loader and per-image compression diagnosis
+
+For a staged private package, point the runtime test at the actual
+loader and a manifest referencing the renamed ICD:
+
+    export M2V_TEST_VULKAN_LOADER="$D/libidroid_vulkan_loader.so"
+    export VK_DRIVER_FILES="$D/manifests/icd.json"
+
+The test helper requires an absolute loader path. Stage validation
+separately, with its own closed dependency graph. This test is not
+an app-UID qualification.
+
+The independent probe now accepts four compression diagnostic modes.
+They require the advertised and enabled imageCompressionControl
+feature, check the exact requested image format properties and
+query the created images' compression properties. On unsupported
+devices, exit 77 is a skip. For each of these modes, keep TU_DEBUG
+unset and use active validation:
+
+    ./probe write.comp.spv --runtime-clear-compression-default
+    ./probe write.comp.spv --runtime-clear-uncompressed-rgb
+    ./probe write.comp.spv --runtime-clear-uncompressed-alpha
+    ./probe write.comp.spv --runtime-clear-uncompressed-both
+
+Compare all 64 configurations, not only the reported compression flags.
+Disabling compression is for diagnostic use, not a production policy.
+The staged 26.3.2 result and failures are recorded in the roadmap.

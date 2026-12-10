@@ -5924,3 +5924,27 @@ index 0000000000000000000000000000000000000000..59accb65224343dfe2d460f48550b3a9
 +!2 = !{!3, !4}
 +!3 = !{i32 0, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.write", !"air.arg_type_name", !"texture2d<float, write>", !"air.arg_name", !"w"}
 +!4 = !{i32 1, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint2", !"air.arg_name", !"gid"}
+diff --git a/crates/metal2vulkan-runtime/src/tests/validation.rs b/crates/metal2vulkan-runtime/src/tests/validation.rs
+index 021120ed77e4ef4f85161f1656fb8d07b9e20a68..56dce5ac26f04dcafa6b61f675e0638b174e21b6 100644
+--- a/crates/metal2vulkan-runtime/src/tests/validation.rs
++++ b/crates/metal2vulkan-runtime/src/tests/validation.rs
+@@ -144,9 +144,17 @@ pub(crate) fn instance(extensions: &[&CStr]) -> Validated {
+ /// [`direct_driver`] loaded, else on those the loader finds; under the layer only where this
+ /// process enabled it ([`instance`]).
+ pub(crate) fn bare(extensions: &[&CStr]) -> Instance {
++    // Qualify the explicit app-local loader without changing the default.
++    let loader = std::env::var_os("M2V_TEST_VULKAN_LOADER").map(PathBuf::from);
++    if let Some(path) = &loader {
++        assert!(path.is_absolute(), "test loader must be an absolute path");
++        println!("test Vulkan loader {}", path.display());
++    }
+     let made = match direct_driver() {
+-        // SAFETY: the driver's library stays loaded for the process (`direct_driver`).
+-        Some(driver) => unsafe { Instance::with_drivers(None, extensions, &[driver]) },
++        // SAFETY: the caller supplies a trusted Vulkan loader, and the
++        // driver's library stays loaded for the process (`direct_driver`).
++        Some(driver) => unsafe { Instance::with_drivers(loader.as_deref(), extensions, &[driver]) },
++        None if loader.is_some() => unsafe { Instance::with_drivers(loader.as_deref(), extensions, &[]) },
+         None => Instance::new(extensions),
+     };
+     made.unwrap_or_else(|error| panic!("{}: an instance at the floor: {error}", test_name()))

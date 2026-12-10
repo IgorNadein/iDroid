@@ -1000,3 +1000,70 @@ actual guest backing ownership (the Android app and imported memory
 are not tested; ADB remains unavailable). The app-local candidate
 driver is not installed. No APK updated. Production split storage,
 render-target/write combinations and imported allocations remain gated.
+
+### CP2/CP4: private Turnip 26.3.2 staging and compression diagnostic
+
+Prepare the app-local driver in parallel with the remaining IOSurface
+gate. Extracted 26.3.2 ICD from the previously verified Termux package;
+the current installed generic loader is 1.4.352. Recursively collected
+21 Bionic libraries, using only the extracted ICD and its exact
+DT_NEEDED closure from the current Termux prefix. Source hashes
+verified after transfer to Kali; staged hashes recorded locally.
+The staged directory is build/turnip-26.3.2 (about 23 MiB), separate
+from the older package. No binaries are committed.
+
+stage-turnip.py now verifies the exact private dependency graph,
+ARM64 ELF shared-library headers, SONAMEs, sole $ORIGIN search path,
+absence of glibc versions, and reachability from loader and ICD.
+The APK script verifies the staged directory before deleting its
+previous build output. Both old and new 21-library closures passed;
+negative controls for missing dependency, host RUNPATH, incorrect
+SONAME and unreachable library were refused. No APK rebuilt.
+
+M2V_TEST_VULKAN_LOADER selects an explicit absolute loader path in
+the runtime test helper, preserving the default selection otherwise.
+The new private package passed all four surface modes under active
+Khronos validation (the diagnostic layer's C++ dependency also
+renamed in the separate test directory, not shipped in the APK),
+with LD_LIBRARY_PATH unset and no UBWC override. Existing GPU-host
+and C harness binaries from the earlier Android build also passed
+the isolated loader smoke test using only the staged directory in
+LD_LIBRARY_PATH: strict refused missing calibration; compatibility
+started and listened with wire 3 and 1024 MiB cached surface RAM;
+C harness reported ok. This qualifies loader packaging and smoke
+startup under Termux UID, not current host rebuild, app UID or guest.
+
+The independent Vulkan clear probe now reproduces RGB corruption on
+26.3.2 with no runtime, AIR or IOSurface: private package 3/8 passing
+64-configuration runs, original Termux-path ICD 3/6. Diagnostic
+TU_DEBUG=noubwc passed 6/6 in each package. Thus packaging is not a
+necessary condition for failure. All these runs had validation active,
+sync validation requested, and no validation errors reported.
+
+Added four independent diagnostic modes using the advertised
+VK_EXT_image_compression_control feature. Query matching image
+format properties, request VK_IMAGE_COMPRESSION_DISABLED_EXT
+only on the selected plane(s) and verify actual per-image compression
+properties via vkGetImageSubresourceLayout2EXT. No runtime-wide
+compression override; no production implementation change. The
+extension documents disabling compression as a diagnostic operation:
+https://docs.vulkan.org/refpages/latest/refpages/source/VkImageCompressionFlagBitsEXT.html
+
+Seven runs per mode (64 pairs / 32768 pixel positions per run) on the
+private 26.3.2 package, without TU_DEBUG:
+- default compression: 5/7 passed, two failures of 512 pixels;
+- RGB-only disabled: 7/7 passed;
+- alpha-only disabled: 6/7 passed, one failure of 512 pixels;
+- both disabled: 7/7 passed.
+Default RGB images reported DEFAULT (no fixed-rate compression);
+alpha already reported DISABLED on every image. Selected RGB
+images reported DISABLED on every image. Final rebuilt probe
+(retire all cases even if requested compression properties differ)
+passed once in each mode. All runs used validation. The targeted
+RGB result narrows the likely cause but does not prove a specific
+internal driver defect or establish a production workaround.
+Further independent driver investigation and broader workload
+qualification are needed before enabling split storage or choosing
+a release driver. Logs and test package: turnip2632-test on phone.
+ADB remains unavailable, imported/actual guest memory is untested.
+Installed APK, packages and global settings unchanged.
