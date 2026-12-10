@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // Real panel TCP server with a recording digitizer sink. No guest needed.
 #include "../../kernel/hostlink.h"
 #include <arpa/inet.h>

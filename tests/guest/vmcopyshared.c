@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // mach_vm_copy must preserve shared destination backing and aliases.
 typedef unsigned long U;
 typedef unsigned int Port;

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 /* Minimal Metal API test, using ObjC dispatch directly so no iOS SDK is needed. */
 typedef unsigned long U;
 typedef void *Obj;

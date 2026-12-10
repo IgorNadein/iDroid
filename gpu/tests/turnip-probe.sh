@@ -1,4 +1,6 @@
 #!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 # Standalone Android/Termux smoke test. Does not launch iOS or change app data.
 # Copy gpu-host, libreims_vgpu.so, reims-vgpu-compile and harness into DIR.
 # Usage: turnip-probe.sh DIR [ICD_JSON]

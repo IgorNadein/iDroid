@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 package dev.idroid.panel;
 
 /** Pure layout and coordinate mapping, shared by drawing and touch routing. */

@@ -1,4 +1,6 @@
 #!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 # Build the small guest Metal clear/readback test without an Apple SDK.
 # It uses a minimal explicit ABI and links only against the guest's own libraries.
 # Full iOS bundles and shader fixtures still require Xcode.

@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 """Measure delivered panel frames during a bounded guest home-screen gesture.
 Run on the phone (Termux), with adb connected and iDroid booted.
 No screenshots, no persistent guest settings; ends on the home screen.

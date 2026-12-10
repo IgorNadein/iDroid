@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // Isolated Vulkan experiment: ordered programmable blending of a split XR10
 // target. No guest firmware, app data, display, or Metal artifacts required.
 #include <vulkan/vulkan.h>

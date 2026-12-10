@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // Exercise the real panel server using an injected transient scanout failure.
 // Build on Android with hostlink.cpp; no iOS guest, no GPU and no app data.
 #include "../../kernel/hostlink.h"

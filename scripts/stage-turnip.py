@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 """Stage trusted ARM64 Android Turnip and Khronos loader binaries for local APK builds.
 
 Input is a directory containing a complete Bionic dependency closure, including

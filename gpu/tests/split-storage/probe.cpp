@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // Independent split XR10 compute-write test. No guest data or Metal binaries.
 #include <vulkan/vulkan.h>
 

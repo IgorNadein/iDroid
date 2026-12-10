@@ -1,4 +1,6 @@
 #!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 # Builds owned shaders and the independent Android probe. Can be split across
 # Kali (NDK) and Termux (glslangValidator); no SDK, firmware or guest files read.
 set -eu

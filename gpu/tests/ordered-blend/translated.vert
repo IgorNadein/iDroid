@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 #version 450
 // Supply the original AIR fixture's location-0 float4 varying.
 layout(location=0) out vec4 source;
