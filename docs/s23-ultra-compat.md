@@ -194,3 +194,27 @@ LLVM 19 could not assemble the modern AIR fixture; LLVM 22 was used instead.
 No Apple metallib or captured diagnostic records are included in Git.
 The new Android GPU build and full on-device Control Center regression
 remain to be verified.
+
+### Shader cache migration and remaining Control Center gap
+
+The first signed update with the BGR10XR blend change reused compiled
+artifacts from the previous translator and repeatedly failed with
+NeedsInput(ColorWrites), aborting backboardd. Rolling back restored boot.
+Reinstalling exactly the same new APK with the host's .cache moved aside
+restored home-ready without that error. The old cache is retained locally.
+Bump the translator SEMANTICS_VERSION from 2423 to 2424 so future updates
+reject stale artifacts by key and envelope, not by manual cache removal.
+The explicit old-envelope regression and the multiple-output compile test
+passed on Kali with LLVM 22.
+
+The Control Center regression did not pass end-to-end. A separate refusal
+was captured for fixed_frag_lph_cpf: RGB10A82PXR10 with source RGB/alpha
+OneMinusDestinationAlpha, destination RGB/alpha One, Add. The existing
+two-plane blend implementation cannot read destination alpha from the other
+plane for the RGB equation. This is not the previous dual-source limitation
+and must not be bypassed by substituting opaque destination alpha. The
+new build remains experimental; a fresh-cache home-ready marker does not
+prove compositor stability. The automated test also encountered an unrelated
+MobileInstallationHelperService credential-restoration abort; distinguish
+that process from backboardd when assessing the UI. No guest shader binary
+or captured descriptor record is published.

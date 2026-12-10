@@ -843,3 +843,39 @@ index 2d286c1820a8912805071ac43faca0bba86f0892..0f4461c06c98f6a53fc6465f9b092380
 +    assert!(shuffles(&pipe, [0, 1, 2, 7]));
 +    assert!(pipe.graphics.color_attachments[2].is_some());
 +}
+diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
+index d7e51033c8ddd41330ad71dea4641ce2750312bc..0b1a25faf37a93119c138235507385a076be5486 100644
+--- a/crates/metal2vulkan/src/cache/mod.rs
++++ b/crates/metal2vulkan/src/cache/mod.rs
+@@ -60,7 +60,7 @@ mod tests;
+ /// unchanged version, and its bless records the version. Independent of the crate's version and of
+ /// [`ARTIFACT_FORMAT_VERSION`]. The commit that bumps it says what changed; this comment keeps no
+ /// history.
+-pub const SEMANTICS_VERSION: u32 = 2423;
++pub const SEMANTICS_VERSION: u32 = 2424;
+ 
+ /// The byte-layout version of encoded artifacts (`CompiledFunction::to_bytes` and the
+ /// [`PipelineArtifact`] encodings). Every encoded artifact carries it, and a decode under another
+diff --git a/crates/metal2vulkan/src/cache/tests.rs b/crates/metal2vulkan/src/cache/tests.rs
+index 926b46821c8cf4260f2f54c416a0ee65cf6c055b..848153a86ef049d0bd793e69808c57b08641993b 100644
+--- a/crates/metal2vulkan/src/cache/tests.rs
++++ b/crates/metal2vulkan/src/cache/tests.rs
+@@ -1060,3 +1060,18 @@ fn a_descriptors_answers_and_reflection_round_trip_under_its_key() {
+         "a reflection is not answers"
+     );
+ }
++
++/// A pre-XR10-source-over artifact must not survive the semantics bump.
++#[test]
++fn pre_native_xr_alpha_artifact_is_stale() {
++    let dev = device("lavapipe");
++    let mut bytes = seal(Kind::RenderPipeline, &[0xaa; 32], &[0xbb; 32], b"old shader");
++    bytes[12..16].copy_from_slice(&2423u32.to_le_bytes());
++    let end = bytes.len() - 8;
++    let checksum = super::checksum::of(&bytes[..end]).to_le_bytes();
++    bytes[end..].copy_from_slice(&checksum);
++    assert!(matches!(
++        super::envelope::open(&bytes, Kind::RenderPipeline, &dev),
++        Err(ArtifactError::Stale)
++    ));
++}
