@@ -145,3 +145,44 @@ feedback-capable GPU; bind the alpha-plane input attachment, carry the
 variant through the pipeline key and runtime compatibility checks, and
 lower the actual destination-over equation. Do not select it for incompatible
 views or layouts, and do not silently permit the refused descriptor.
+
+### Ordered blending integration, phase 2: shader lowering
+
+Phase 1 GPU library/host built successfully for Android. The independent
+Turnip host/C API smoke test on S23 Ultra passed (strict calibration
+refusal, explicit compatibility mode, host listening, harness OK).
+The additional log grep for the extension name returned no match, so
+the smoke test does not independently confirm the actual extension
+enable list on the device.
+
+Phase 2 lowers the exact split-plane RGB10A82PXR10 destination-over
+descriptor through explicitly supplied float input attachments, with
+ordered color-access support and a single raster sample. Both RGB and
+alpha equations are emitted, with code-space round-even quantization
+and zero RGB-plane padding. The link removes fixed-function blending
+only for the matching descriptor and both declared input bindings.
+No automatic runtime selection yet: the current descriptor mapping
+does not advertise the split-plane pair. The existing refusal remains
+for all unsupported combinations, including pairs outside the existing
+four input slots. The link now permits an empty set 1 placeholder for
+shaders that read only input attachments. Semantics version 2424 -> 2425
+invalidates previously cached compiled artifacts.
+
+The new owned AIR regression tests a hole in color slots and an alpha
+plane at slot 3, refuses missing inputs, checks both declared bindings,
+links without fixed blending, and validates SPIR-V. Installed the current
+SPIRV-Tools 2026.4 package into an isolated build directory (no system
+package changes); the NDK validator is too old for the current tool flags.
+Updated the older BGR10 XR source-over regression to expect native alpha
+where the actual dual-source limit is one, rather than always expecting
+a second output. All seven extended-target tests and four blend unit
+tests passed. The new translated shader has not yet been executed on the
+phone; the earlier 8192-pixel GLSL probe was a separate feasibility test.
+The numerical result approximates Metal's half tile using quantized
+per-fragment UNORM storage; no claim of exact Metal equivalence.
+
+Next: connect the two actual plane input references and descriptor views
+to a render-pass variant, including feedback-capable devices, and test
+the generated shader in that variant on Adreno. Do not select the
+programmable shader for a dynamic pass or a bare/no-input variant.
+Keep the installed baseline APK unchanged until that integration passes.
