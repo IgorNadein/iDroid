@@ -109,3 +109,32 @@ Alternates baseline and TU_DEBUG=noubwc (test process only) and tests both
 translated and no-dispatch controls. Every failure/skip is reported, logs
 are retained, and any nonpassing run makes the command exit nonzero.
 No driver defaults are modified. See the fork audit for observed results.
+
+### Independent runtime-shaped transfer control
+
+`--runtime-clear` exercises 64 image pairs with optimal tiling and actual
+candidate RGB/alpha usage flags (0x1f/0xf), 31/32 widths, clear and
+readback, without dispatch. Additional experimental modes each vary
+one condition: `--runtime-clear-no-color`, `--runtime-clear-direct`,
+`--runtime-clear-symmetric`, `--runtime-clear-rgb-only` (alpha allocated
+but unused), `--runtime-clear-reverse-copy`, `--runtime-clear-copy-barrier`,
+`--runtime-clear-distant`. A nonzero mismatch count is a failure, not a
+tolerance or a retry. The probe prints the actual driver and validation
+tool state.
+
+For an isolated driver comparison, stage trusted ICD manifests and
+Khronos validation layer with their library paths/dependencies. On
+Termux, apt download and dpkg-deb -x can stage packages without installing
+or upgrading the existing driver. Verify package hashes against the
+signed index, adjust manifests to the extracted library path, and use:
+
+    export VK_LAYER_PATH=/path/to/layer-manifest-directory
+    sh stress-driver-clear.sh ./probe write.comp.spv /path/old.json /path/new.json ./driver-logs 8
+
+This script requires the validation tool to be active, requests
+synchronization validation, alternates driver order, retains every log
+and reports failures. For runtime tests unset METAL2VULKAN_TEST_UNVALIDATED
+when a working layer is staged. M2V_TEST_SPLIT_MAP_BEFORE is a diagnostic
+mapping-time control, not a product setting. See
+docs/s23-xr10-driver-validation.md for results and the remaining
+ordered-surface regression blocking a driver upgrade.

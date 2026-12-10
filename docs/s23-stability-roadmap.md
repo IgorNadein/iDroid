@@ -702,3 +702,25 @@ do not disable compression globally or enable split storage in production.
 The next task is to minimize the transfer clear/readback failure across
 identical Vulkan setup, then finish the runtime storage synchronization.
 No Vulkan validation layer available and no performance claims from these tests.
+
+### CP2: validated transfer reproducer and driver-version gate
+
+See [s23-xr10-driver-validation.md](s23-xr10-driver-validation.md).
+Corrected the candidate split alpha image's missing TRANSFER_SRC usage;
+assert both images permit transfer and storage. This fixed a Vulkan
+contract violation, but old Turnip still exhibited RGB corruption.
+Independent Vulkan clear/readback reproduced it without AIR, dispatch,
+runtime or pooled allocation (2/12 baseline passes vs 12/12 noubwc).
+Mapping before/after, removing GENERAL or COLOR_ATTACHMENT, reversing
+copies, adding a transfer barrier and separating readback offsets did
+not eliminate the defect.
+
+Validation layer 1.4.368 is now available in an isolated Termux test
+directory. Turnip 26.3.2 candidate passed 8/8 interleaved independent
+clear/readback runs (26.0.6 5/8) and six full runtime suites with
+validation, no compression override. But 26.3.2 consistently fails
+the existing mixed ordered IOSurface test, even with noubwc (0/3 each,
+26.0.6 3/3 each). Do not upgrade driver or activate production storage
+yet. Next isolate that regression by comparing actual device capability
+and render/attachment paths; retain both old and new driver gates.
+No APK installation or app-UID validation of the new driver (ADB offline).
