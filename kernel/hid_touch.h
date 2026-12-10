@@ -40,6 +40,7 @@ static_assert(sizeof(Element) == 188);
 struct Contact {
   bool down = false;
   float x = 0, y = 0;
+  bool from_edge = false;
 };
 
 struct Report {
@@ -57,10 +58,15 @@ inline Report build(std::array<Contact, 5>& fingers, uint32_t finger, uint32_t p
     return report;
   auto& f = fingers[finger];
   if ((phase == 0) == f.down) return report;
-  f = {phase != 2, std::clamp(x, 0.f, 1.f), std::clamp(y, 0.f, 1.f)};
+  f.down = phase != 2;
+  f.x = std::clamp(x, 0.f, 1.f);
+  f.y = std::clamp(y, 0.f, 1.f);
+  if (phase == 0)
+    f.from_edge = f.x < rim_x || f.x > 1-rim_x || f.y < rim_y || f.y > 1-rim_y;
   uint32_t change = phase == 1 ? kPosition : kRange | kTouch | kIdentity;
-  if (phase == 0 && (f.x < rim_x || f.x > 1-rim_x || f.y < rim_y || f.y > 1-rim_y))
-    change |= kFromEdgeTip;
+  // Retain the origin flag through every sample, including the lift. UIKit
+  // reads it after the contact has travelled beyond the edge.
+  if (f.from_edge) change |= kFromEdgeTip;
   bool any = false;
   for (const auto& g : fingers) any |= g.down;
   EventHeader head{};
@@ -89,7 +95,7 @@ inline Report build(std::array<Contact, 5>& fingers, uint32_t finger, uint32_t p
     e.transducer_index = k + 1;
     e.transducer_type = 2;
     e.identity = k + 2;
-    e.event_mask = k == finger ? change : 0;
+    e.event_mask = k == finger ? change : (g.from_edge ? kFromEdgeTip : 0);
     e.orientation_type = 2;
     e.quality = e.density = e.irregularity = 1.0;
     e.major_radius = e.minor_radius = 5.0;
@@ -103,6 +109,7 @@ inline Report build(std::array<Contact, 5>& fingers, uint32_t finger, uint32_t p
   report.elements[0].e = hand;
   for (uint32_t k = 0; k < n; ++k) report.elements[k].h.event_count = n;
   report.count = n;
+  if (phase == 2) f.from_edge = false;
   return report;
 }
 
