@@ -11,7 +11,11 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <array>
 #include <atomic>
+#include <cmath>
+#include <map>
+#include <mutex>
 #include <cerrno>
 #include <cstring>
 #ifdef __aarch64__
@@ -49,6 +53,74 @@ struct PanelClient {
 };
 std::atomic<InputSink> g_sink{nullptr};
 std::atomic<bool> g_started{false};
+
+// Finger IDs on the wire are local to each TCP connection. The digitizer
+// has five global contacts. Keep ownership until UP or disconnect, and
+// serialize delivery so a new client cannot reuse a slot before its UP.
+std::mutex g_input_lock;
+struct Contact {
+  PanelClient* owner = nullptr;
+  uint32_t local = 0;
+  float x = 0, y = 0;
+};
+std::array<Contact, 5> g_contacts{};
+std::map<uint32_t, PanelClient*> g_keys;
+
+void deliver_input(PanelClient* client, Input in) {
+  std::lock_guard<std::mutex> hold(g_input_lock);
+  auto sink = g_sink.load();
+  if (!sink) return;
+  if (in.kind == Input::kTouch) {
+    if (in.a >= g_contacts.size() || in.b > 2 ||
+        !std::isfinite(in.x) || !std::isfinite(in.y)) return;
+    size_t slot = g_contacts.size(), free = slot;
+    for (size_t i = 0; i < g_contacts.size(); ++i) {
+      auto& c = g_contacts[i];
+      if (c.owner == client && c.local == in.a) slot = i;
+      if (!c.owner && free == g_contacts.size()) free = i;
+    }
+    if (in.b == 0) {
+      if (slot != g_contacts.size() || free == g_contacts.size()) return;
+      slot = free;
+      g_contacts[slot] = {client, in.a, in.x, in.y};
+    } else {
+      if (slot == g_contacts.size()) return;
+      g_contacts[slot].x = in.x;
+      g_contacts[slot].y = in.y;
+    }
+    in.a = static_cast<uint32_t>(slot);
+    sink(in);
+    if (in.b == 2) g_contacts[slot] = {};
+  } else {
+    if (in.b > 1) return;
+    auto it = g_keys.find(in.a);
+    if (in.b) {
+      // A repeated DOWN or a competing client's key cannot steal ownership.
+      if (it != g_keys.end() || g_keys.size() >= 64) return;
+      g_keys.emplace(in.a, client);
+    } else {
+      if (it == g_keys.end() || it->second != client) return;
+      g_keys.erase(it);
+    }
+    sink(in);
+  }
+}
+
+void release_input(PanelClient* client) {
+  std::lock_guard<std::mutex> hold(g_input_lock);
+  auto sink = g_sink.load();
+  for (size_t i = 0; i < g_contacts.size(); ++i) {
+    auto& c = g_contacts[i];
+    if (c.owner != client) continue;
+    if (sink) sink(Input{Input::kTouch, static_cast<uint32_t>(i), 2, c.x, c.y, 0});
+    c = {};
+  }
+  for (auto it = g_keys.begin(); it != g_keys.end();) {
+    if (it->second != client) { ++it; continue; }
+    if (sink) sink(Input{Input::kKey, it->first, 0, 0, 0, 0});
+    it = g_keys.erase(it);
+  }
+}
 
 bool write_all(int fd, const void* p, size_t n) {
   const uint8_t* b = static_cast<const uint8_t*>(p);
@@ -102,8 +174,9 @@ void* touch_main(void* arg) {
     } else {
       break;
     }
-    if (InputSink sink = g_sink.load()) sink(in);
+    deliver_input(client, in);
   }
+  release_input(client);
   pthread_mutex_lock(&g_lock);
   client->gone = true;
   pthread_cond_broadcast(&g_cond);

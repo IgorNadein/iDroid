@@ -383,3 +383,29 @@ Next acceptance tests:
   fixtures, then the actual screens; do not hide missing widgets.
 - Repeat frame pacing and extended mixed interaction once correctness
   blockers are resolved.
+
+### Input lifetime regression (user video, 2026-12-10)
+
+An 18.7-second user recording of the inset-aware build shows Control
+Center closing to Settings, repeated attempts to interact while Settings
+remains visible, then the guest lock screen and a return to Settings.
+The recording does not establish whether Android intercepted the home
+gesture or whether iOS ignored a delivered gesture.
+
+Code audit found an independent definite bug: the panel TCP reader
+never released contacts or held keys when its client disconnected.
+The global digitizer rejects another DOWN on an already held contact.
+Two simultaneous clients also shared wire finger IDs, allowing one
+client to interfere with another's contact. The server now maps
+connection-local IDs to its five physical slots, serializes input
+delivery, and releases only the departing client's held contacts and
+keys, at their last coordinates. Invalid/duplicate input is ignored.
+No Android system navigation setting is changed.
+
+The real TCP server regression tests/host/panel_input.cpp passed five
+consecutive ARM64 runs on SM-S918B, including two clients using the same
+wire finger ID, mid-gesture disconnect, held power release, another
+client's uninterrupted contact and reconnect. Android kernel build
+passed. This addresses stale input state, not proof of correct iOS
+Home gesture recognition or the original recording's root cause.
+The actual guest gesture and native keyboard still need validation.
