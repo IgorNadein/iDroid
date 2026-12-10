@@ -116,8 +116,17 @@ final class Gpu {
         try (FileOutputStream out = new FileOutputStream(manifest)) {
             out.write(json.getBytes(java.nio.charset.StandardCharsets.UTF_8));
         }
-        p = attempt(cmd, dir, log, loader, manifest);
-        if (p != null) Log.i(TAG, "GPU backend: app-local Mesa Turnip (uncalibrated GPU times)");
+        // The generic Turnip ICD supplied here has no Android WSI swapchain. Do not
+        // claim direct display ownership: ikernel's panel link can read back the
+        // GPU-rendered IOSurface and deliver it to the Android view instead.
+        List<String> turnipCmd = new ArrayList<>(cmd);
+        int display = turnipCmd.indexOf("--display");
+        if (display >= 0) {
+            turnipCmd.remove(display + 1);
+            turnipCmd.remove(display);
+        }
+        p = attempt(turnipCmd, dir, log, loader, manifest);
+        if (p != null) Log.i(TAG, "GPU backend: app-local Mesa Turnip (panel readback, uncalibrated GPU times)");
         return p;
     }
 

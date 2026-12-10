@@ -114,3 +114,20 @@ display, shader compilation, performance or guest daemon stability. The
 existing installation was not replaced; the temporary guest executable was
 removed from its root after the test. The developer binaries and logs remain
 under files/dev/s23-gpu-test.
+
+## Installed APK: Android display path
+
+The full APK was built on Kali with NDK r29 and a persistent local signing
+key. The original guest data was archived (sparse disk preserved), verified,
+and restored after changing the APK signature; no firmware download was needed.
+
+The first GPU boot reached SpringBoard, but the display was black. The generic
+Turnip ICD does not provide the Android WSI swapchain required by the direct
+AHardwareBuffer display path. The GPU host falsely accepted presentation even
+though its window remained empty. Disable direct display for the optional
+Turnip backend and use the existing ikernel panel-link readback of IOSurfaces;
+leave the system Vulkan display path unchanged. An in-place signed APK update
+preserved the restored root. SpringBoard wrote home-ready and an Android
+screenshot contained the actual home screen. Significant color/texture
+corruption and the pre-existing IconServices crash remain; this is not a
+production-ready graphical backend. Readback also adds CPU/copy overhead.
