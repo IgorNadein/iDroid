@@ -651,3 +651,195 @@ index b2841d6d4ac3aaa08d4a1d5b0697ab89fc1b9d88..0dd934308c1bef277dacf456f4bff1ba
          core.counters.calibrated(host_time().saturating_sub(began));
          let (values, _) = read.ok()?;
          let host = host_nanos(values[1])?;
+diff --git a/crates/metal2vulkan/src/lower/stage_io/extended_unorm_color.rs b/crates/metal2vulkan/src/lower/stage_io/extended_unorm_color.rs
+index 53a158722bc870a00f5f3822e748da7273d26cdf..125a8b577a92f1b3b253b31d4278b4bc2cb05116 100644
+--- a/crates/metal2vulkan/src/lower/stage_io/extended_unorm_color.rs
++++ b/crates/metal2vulkan/src/lower/stage_io/extended_unorm_color.rs
+@@ -85,7 +85,12 @@ pub(super) fn plan(
+         }
+         cx.precision.extend(notes(e.pixel_format, &b));
+     }
++    let native_alpha = e.blend.is_some_and(|b|
++        crate::pipeline::extended_blend::native_bgr_alpha(e.pixel_format, &b, cx.profile));
+     let sp = &mut cx.families.stage_io;
++    if native_alpha {
++        sp.native_bgr_alpha.insert(color);
++    }
+     sp.interface.extended_unorm_colors.insert(color, e);
+     sp.extended_unorm.insert(color, e);
+     Ok(Some(IoType {
+@@ -102,6 +107,7 @@ pub(super) fn encode(
+     e: ExtendedUnormColor,
+     f: Form,
+     x: Value,
++    native_alpha: bool,
+ ) -> BResult<Value> {
+     let four = e.pixel_format == PixelFormat::BGRA10XR;
+     let (scale, max, offset) = extended_unorm_field(four);
+@@ -161,6 +167,9 @@ pub(super) fn encode(
+             }
+         };
+     }
++    if native_alpha && blended {
++        return fb.vector_shuffle(fractions, v, &[0, 1, 2, 7]);
++    }
+     let one = per_lane_f(fb, [1.0; 4])?;
+     fb.vector_shuffle(fractions, one, &[0, 1, 2, 7])
+ }
+diff --git a/crates/metal2vulkan/src/lower/stage_io/mod.rs b/crates/metal2vulkan/src/lower/stage_io/mod.rs
+index 60005d6d89564f2b413c891ec3010422f256547b..a4ca618542a6541edbeb66a62913f0450d513770 100644
+--- a/crates/metal2vulkan/src/lower/stage_io/mod.rs
++++ b/crates/metal2vulkan/src/lower/stage_io/mod.rs
+@@ -432,6 +432,8 @@ pub struct StageIoPlan {
+     /// stores as the codes' fractions, or the corrected source of their blend
+     /// (`extended_unorm_color::encode`).
+     pub extended_unorm: BTreeMap<u32, crate::pipeline::lower_inputs::ExtendedUnormColor>,
++    /// BGR10_XR source-over using the spare alpha lane instead of dual-source blending.
++    pub native_bgr_alpha: BTreeSet<u32>,
+     /// The word attachments whose `float` or `half` output each return stores as the word Metal
+     /// stores (`word_color::encode`), with each word's layout.
+     pub words_written: BTreeMap<u32, crate::metal::format::WordAttachment>,
+@@ -2429,7 +2431,10 @@ fn output_part(
+         ) {
+             (Some(w), _, _) => word_color::encode(fb, w, (o.link.form, part))?,
+             (None, Some(e), _) => extended_color::encode(fb, e, o.link.form, part)?,
+-            (None, None, Some(e)) => extended_unorm_color::encode(fb, e, o.link.form, part)?,
++            (None, None, Some(e)) => extended_unorm_color::encode(
++                fb, e, o.link.form, part,
++                cx.plan.families.stage_io.native_bgr_alpha.contains(&color),
++            )?,
+             (None, None, None) => color_write::round(cx, fb, color, o.link.form, part)?,
+         },
+         None => part,
+diff --git a/crates/metal2vulkan/src/pipeline/extended_blend.rs b/crates/metal2vulkan/src/pipeline/extended_blend.rs
+index 422325999c73cb9b265c82d70b9346b59225380d..ddd74cbbdd861ea26f6f1d2e15b9df51aa31c623 100644
+--- a/crates/metal2vulkan/src/pipeline/extended_blend.rs
++++ b/crates/metal2vulkan/src/pipeline/extended_blend.rs
+@@ -329,6 +329,19 @@ pub(crate) fn notes(pf: PixelFormat, b: &ExtendedUnormBlend) -> Vec<PrecisionNot
+     notes
+ }
+ 
++/// Low dual-source limits cannot blend an XR10 target beside other outputs.
++/// BGR10_XR has no observable alpha channel. For premultiplied source-over,
++/// put the source alpha in the spare output lane instead of a second output.
++/// The alpha blend preserves opaque padding when the destination is opaque;
++/// arbitrary initial padding bits are not guaranteed to become ones.
++pub(crate) fn native_bgr_alpha(pf: PixelFormat, b: &ExtendedUnormBlend, p: &DeviceProfile) -> bool {
++    pf == PixelFormat::BGR10XR
++        && p.fields().limits.max_fragment_dual_src_attachments <= 1
++        && b.source_rgb == BlendFactor::One
++        && b.destination_rgb == BlendFactor::OneMinusSourceAlpha
++        && b.rgb_operation == BlendOperation::Add
++}
++
+ /// Vulkan's blend of attachment `a`, of `BGR10_XR` or `BGRA10_XR`, or of `RGB10A8_2P_XR10`'s color
+ /// plane, on `p` (the module docs): `None` without blending, `NotImplemented(Format)` where none
+ /// is Metal's (naming `FormatCause::TwoPlaneBlend` for `RGB10A8_2P_XR10`),
+@@ -355,7 +368,11 @@ pub(crate) fn extended_blend(
+         return Err(refused());
+     }
+     let b = ExtendedUnormBlend::of(a);
+-    let (reads, [rgb_op, alpha_op]) = reads(pf, &b).ok_or_else(refused)?;
++    let (mut reads, [rgb_op, alpha_op]) = reads(pf, &b).ok_or_else(refused)?;
++    let native_alpha = native_bgr_alpha(pf, &b, p);
++    if native_alpha {
++        reads[0] = Read::Alpha(true);
++    }
+     let synthesized = reads.iter().any(|r| matches!(r, Read::Synthesized(..)));
+     let factor = |r: Read| match r {
+         Read::Constant(v) => v,
+@@ -377,9 +394,13 @@ pub(crate) fn extended_blend(
+         dst_color: factor(reads[0]),
+         color_op: rgb_op,
+         src_alpha,
+-        dst_alpha: match four(pf) {
+-            true => factor(reads[1]),
+-            false => V::ZERO,
++        dst_alpha: if native_alpha {
++            V::ONE_MINUS_SRC_ALPHA
++        } else {
++            match four(pf) {
++                true => factor(reads[1]),
++                false => V::ZERO,
++            }
+         },
+         alpha_op,
+     };
+diff --git a/crates/metal2vulkan/src/pipeline/extended_blend/tests.rs b/crates/metal2vulkan/src/pipeline/extended_blend/tests.rs
+index 451c00c5c27651fa85a4c6020b3c8a63e1a61c95..e8d2a4832d84a77128e98005c825b2690c890d39 100644
+--- a/crates/metal2vulkan/src/pipeline/extended_blend/tests.rs
++++ b/crates/metal2vulkan/src/pipeline/extended_blend/tests.rs
+@@ -343,3 +343,35 @@ fn two_plane_blends_split_between_the_planes() {
+     let e = plane_blend(&two_plane(F::One, F::Source1Alpha, O::Add), &p).expect_err("second");
+     assert!(two_plane_refusal(&e), "{e}");
+ }
++
++#[test]
++fn low_dual_source_limit_uses_bgr_spare_alpha_for_source_over() {
++    use BlendFactor as F;
++    use BlendOperation as O;
++    use vk::BlendFactor as V;
++    let mut p = crate::pipeline::testing::profile("lavapipe").expect("profile");
++    p.edit(|x| x.limits.max_fragment_dual_src_attachments = 1);
++    let mut c = ColorAttachmentDescriptor::new(PixelFormat::BGR10XR);
++    c.blending_enabled = true;
++    c.source_rgb_blend_factor = F::One;
++    c.destination_rgb_blend_factor = F::OneMinusSourceAlpha;
++    c.rgb_blend_operation = O::Add;
++    let b = extended_blend(&c, &p).unwrap().unwrap();
++    assert_eq!(b.state.dst_color, V::ONE_MINUS_SRC_ALPHA);
++    assert_eq!(b.state.src_alpha, V::ONE);
++    assert_eq!(b.state.dst_alpha, V::ONE_MINUS_SRC_ALPHA);
++    assert!(!b.state.reads_second_output());
++    assert_eq!(b.lanes, None);
++    // For opaque destination padding, a + 1*(1-a) remains one.
++    for i in 0..=1024 {
++        let a = f64::from(i)/1024.0;
++        assert_eq!(a + (1.0-a), 1.0);
++    }
++    p.edit(|x| x.limits.max_fragment_dual_src_attachments = 4);
++    let b = extended_blend(&c, &p).unwrap().unwrap();
++    assert!(b.state.reads_second_output());
++    assert!(b.lanes.is_some());
++    p.edit(|x| x.limits.max_fragment_dual_src_attachments = 1);
++    c.pixel_format = PixelFormat::BGRA10XR;
++    assert!(extended_blend(&c, &p).unwrap().unwrap().state.reads_second_output());
++}
+diff --git a/crates/metal2vulkan/src/tests/engine_rotated_colors.rs b/crates/metal2vulkan/src/tests/engine_rotated_colors.rs
+index 2d286c1820a8912805071ac43faca0bba86f0892..0f4461c06c98f6a53fc6465f9b092380e054772a 100644
+--- a/crates/metal2vulkan/src/tests/engine_rotated_colors.rs
++++ b/crates/metal2vulkan/src/tests/engine_rotated_colors.rs
+@@ -329,3 +329,33 @@ fn argb8_attachments_take_the_output_mask_and_blend_rotated() {
+     }
+     assert!(checked > 0);
+ }
++
++/// Low-dual-source devices can compile XR10 source-over beside a second output
++/// without emitting a dual-source fragment interface.
++#[test]
++fn bgr10_xr_source_over_with_multiple_outputs_at_limit_one() {
++    let Some(bc) = fixture() else {
++        return;
++    };
++    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
++        .join("../metal2vulkan-validation/profiles/lavapipe.json");
++    let mut desc = DeviceDescription::from_khronos_json(
++        &std::fs::read_to_string(path).expect("profile"), None,
++    ).expect("description");
++    desc.limits.max_fragment_dual_src_attachments = 1;
++    let dev = Device::from_queries(desc).expect("device");
++    let mut a = ColorAttachmentDescriptor::new(PixelFormat::BGR10XR);
++    a.blending_enabled = true;
++    a.source_rgb_blend_factor = BlendFactor::One;
++    a.destination_rgb_blend_factor = BlendFactor::OneMinusSourceAlpha;
++    a.destination_alpha_blend_factor = BlendFactor::OneMinusSourceAlpha;
++    let pipe = dev.compile_render_pipeline(
++        &descriptor(&bc, a, true), &Budget::standard(),
++    ).expect("XR10 source-over with multiple outputs");
++    let blend = pipe.graphics.color_attachments[0].unwrap().blend.unwrap();
++    assert_eq!(blend.dst_color, vk::BlendFactor::ONE_MINUS_SRC_ALPHA);
++    assert_eq!(blend.dst_alpha, vk::BlendFactor::ONE_MINUS_SRC_ALPHA);
++    assert!(!second_output(&pipe));
++    assert!(shuffles(&pipe, [0, 1, 2, 7]));
++    assert!(pipe.graphics.color_attachments[2].is_some());
++}

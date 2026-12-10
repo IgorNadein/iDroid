@@ -164,3 +164,33 @@ showed normal wallpaper, icon colours and Dock with the GPU host active.
 This is an SDR readback conversion, not full HDR/colour-space management.
 Widgets still appear blank and animation speed and stability need further
 verification; the unsupported FetchedAttachment draw is not fixed here.
+
+## Control Center: BGR10 XR source-over on a single-dual-source device
+
+Control Center sometimes triggers a backboardd abort ("Metal failed to build
+render pipeline"). The on-device refused-pipeline record confirmed that
+path_blit_frag_lph writes three outputs: BGR10XR color 0 (premultiplied
+source-over), RGBA16Float color 1 (write mask none), R32Float color 2 (red).
+The translator synthesized a second output for color 0 to pass its source
+alpha; Vulkan's dual-source limit of 1 then rejected the pipeline (3 outputs).
+CPU and a trial reduce-transparency setting did not reliably avoid all crashes;
+the accessibility preference was restored.
+
+For BGR10XR premultiplied source-over (One, OneMinusSourceAlpha, Add) on
+profiles with maxFragmentDualSrcAttachments <= 1, use the spare alpha lane
+of the first output and ordinary SRC_ALPHA factors instead. Keep the existing
+XR correction of the RGB source term. The alpha blend preserves opaque
+padding where the target starts opaque (a + 1*(1-a)); arbitrary initial
+padding bits are not guaranteed to become ones. The format has no observable
+Metal alpha, but raw padding-bit readback can differ; this is experimental.
+No Vulkan capability or limit is inflated, and BGRA10XR, other blends and
+high-limit devices retain their original path.
+
+Four extended_blend unit tests passed, including the new low-limit test.
+A synthetic two-output pipeline using stage_io.ll compiled successfully
+with LLVM 22 on a profile limited to one dual-source attachment: its
+SPIR-V contains no index-1 output, and its blend uses native source alpha.
+LLVM 19 could not assemble the modern AIR fixture; LLVM 22 was used instead.
+No Apple metallib or captured diagnostic records are included in Git.
+The new Android GPU build and full on-device Control Center regression
+remain to be verified.
