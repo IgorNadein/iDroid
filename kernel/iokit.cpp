@@ -773,7 +773,11 @@ bool front_lock(hostlink::Picture* out) {
   }
   t_front_read = id;
   // (Where the GPU works on the surface in place, its pixels are made current first.)
-  iosurface::cpu_reads(id);
+  if (!iosurface::cpu_reads(id)) {
+    iosurface::unhold(id);
+    t_front_read = 0;
+    return false;
+  }
   return true;
 }
 void front_unlock() {
@@ -916,6 +920,11 @@ void* show_swaps(void*) {
     if (swap.blank) {
       // The GPU's host shows the surface no longer, so the compositor may let go of it.
       if (g_front_on_host.exchange(false)) gpu::present_surface(0);
+      // A blank display no longer owns the previous scanout. Release its
+      // retire events, even if no subsequent frame is queued during sleep.
+      for (const SwapEvent& e : shown) gpu::event_signal(e.name, e.value);
+      shown.clear();
+      settle = false;
       continue;
     }
     const uint64_t taken_ms = frames_now_ms();

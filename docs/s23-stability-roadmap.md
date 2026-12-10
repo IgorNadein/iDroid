@@ -70,3 +70,33 @@ resolution a raw RGBA frame is approximately 11.85 MB; at 60 FPS the raw
 payload alone is approximately 711 MB/s. Avoid unnecessary copies, and
 investigate a shared-buffer presentation path before trying to raise the
 frame rate cap.
+
+### Scanout liveness hardening
+
+The stalled-session log contains a successful new panel listener and XR10
+scanout after backboardd restarted. A port-binding failure alone therefore
+does not explain that session. Code audit found independent correctness and
+liveness defects:
+
+- GPU CPU-lock timeout previously fell through as success, potentially
+  discarding still-running writes and reporting stale pixels. A failed
+  download also looked successful. Preserve pending writes/dirty state and
+  return the actual IOReturn; guest IOSurfaceLock and panel reads propagate
+  the failure. No CPU read is reported ready after unsuccessful sync.
+- A panel client consumed the last changed notification even if its read
+  failed. Retry the pending scan at 250 ms intervals while the panel is
+  powered, without another compositor swap. Do not retry while asleep,
+  send duplicate frames, or poll after a successful read.
+- A blank swap did not retire the previously shown swap's events. Signal and
+  clear those events when the screen lets go of the scanout.
+- A listener thread/bind failure left its process permanently marked as
+  serving. Reset the start flag so a later swap can attempt to bind again.
+
+Android kernel and GPU-host compilation succeeded. The owned
+tests/host/panel_retry.cpp uses the real panel TCP server with a transiently
+unavailable one-pixel scanout and a stub host-thread adapter. It passed on
+SM-S918B: failure followed by a successful final-frame retry without a new
+notification, and pause/recovery through sleep/wake. This is a targeted
+transport regression, not proof that the original compositor stall or all
+GPU synchronization failures are fixed. Full GPU/guest fault injection and
+integration testing are still required. Keep baseline APK installed.

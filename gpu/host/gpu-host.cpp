@@ -2311,8 +2311,9 @@ class Host {
              std::any_of(writes.begin(), writes.end(), [&](const auto& w) { return still_runs(w.first, w.second); })) {
         if (std::chrono::steady_clock::now() >= deadline) {
           if (++surface_waits_out_ <= 8)
-            say("surface %u: a CPU lock goes on with a command buffer that writes it not complete after 5 s",
-                surface);
+            say("surface %u: CPU lock timed out waiting for a GPU writer after 5 s", surface);
+          // Keep the writes and dirty bit pending: a timeout is not completion.
+          result = kIOReturnTimeout;
           break;
         }
         changed_.wait_for(queues, std::chrono::milliseconds(100));
@@ -2325,8 +2326,11 @@ class Host {
       download.block_offset = offset;
       std::vector<uint8_t> reply;
       result = post(bytes_of(download), RGFX_EVT_COMPLETE, &reply, nullptr, [&] { return peer_gone(fd); });
-      if (result == kIOReturnSuccess && status_of(reply) != RGFX_STATUS_OK && ++surface_downloads_refused_ <= 8)
-        say("surface %u: the device's copy was not written to its pages (status %u)", surface, status_of(reply));
+      if (result == kIOReturnSuccess && status_of(reply) != RGFX_STATUS_OK) {
+        if (++surface_downloads_refused_ <= 8)
+          say("surface %u: the device's copy was not written to its pages (status %u)", surface, status_of(reply));
+        result = kIOReturnInternalError;
+      }
     }
     hold.lock();
     auto it = surfaces_.find(surface);

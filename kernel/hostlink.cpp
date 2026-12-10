@@ -205,14 +205,33 @@ void* serve_client(void* arg) {
   uint32_t seen_host = g_host_changes;
   pthread_mutex_unlock(&g_lock);
   pthread_t reader;
-  create_host_thread(&reader, nullptr, touch_main, &client);
+  if (create_host_thread(&reader, nullptr, touch_main, &client) != 0) {
+    close(fd);
+    return nullptr;
+  }
   std::vector<uint8_t> out;
   uint64_t sent_hash = 0, scanned_at = 0;
   int sent_power = -1;
+  bool retry = false;  // the latest frame could not be synchronized yet
   while (true) {
     uint32_t hdr[4] = {};
     pthread_mutex_lock(&g_lock);
-    while (!client.gone && g_changes == seen && sent_power == g_power) pthread_cond_wait(&g_cond, &g_lock);
+    while (!client.gone && g_changes == seen && sent_power == g_power) {
+      if (!retry || !g_power) {
+        pthread_cond_wait(&g_cond, &g_lock);
+      } else {
+        // A failed read must not consume the last notification forever. Retry
+        // at a bounded rate, even if the compositor has stopped submitting.
+        timespec until{};
+        clock_gettime(CLOCK_REALTIME, &until);
+        until.tv_nsec += 250000000;
+        if (until.tv_nsec >= 1000000000) {
+          ++until.tv_sec;
+          until.tv_nsec -= 1000000000;
+        }
+        if (pthread_cond_timedwait(&g_cond, &g_lock, &until) == ETIMEDOUT) break;
+      }
+    }
     bool gone = client.gone;
     bool power_changed = !gone && sent_power != g_power;
     if (power_changed) {
@@ -233,14 +252,19 @@ void* serve_client(void* arg) {
     pthread_mutex_lock(&g_lock);
     // Nothing to read for a client that takes none of the host's pictures, where every change
     // since was one of those.
-    const bool skip = !client.host_shown && g_changes - seen == g_host_changes - seen_host;
+    const bool skip = !client.host_shown && g_changes != seen &&
+                      g_changes - seen == g_host_changes - seen_host;
     seen = g_changes;  // changes from here on are another picture
     seen_host = g_host_changes;
     pthread_mutex_unlock(&g_lock);
-    if (skip) continue;
+    if (skip) {
+      retry = false;
+      continue;
+    }
     scanned_at = now_ms();
     uint32_t w = 0, h = 0;
     uint64_t hash = scan(&out, &w, &h);
+    retry = !hash;
     if (!hash || hash == sent_hash) continue;  // nothing to show, or the same picture again
     sent_hash = hash;
     hdr[0] = kFrameMagic;
@@ -267,6 +291,7 @@ void* listen_main(void*) {
     // Another process has the panel (a second framebuffer client), or no network.
     logf("ikernel: panel link: cannot listen on 127.0.0.1:%d: errno %d", g_port, errno);
     if (ls >= 0) close(ls);
+    g_started.store(false);  // the next change may retry after the old owner exits
     return nullptr;
   }
   logf("ikernel: panel link on 127.0.0.1:%d", g_port);
@@ -284,6 +309,7 @@ void* listen_main(void*) {
     pthread_detach(thread);
   }
   close(ls);
+  g_started.store(false);
   return nullptr;
 }
 
@@ -420,7 +446,8 @@ void start() {
   pthread_attr_t attr;
   pthread_attr_init(&attr);
   pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-  create_host_thread(&t, &attr, listen_main, nullptr);
+  if (create_host_thread(&t, &attr, listen_main, nullptr) != 0)
+    g_started.store(false);
   pthread_attr_destroy(&attr);
 }
 
