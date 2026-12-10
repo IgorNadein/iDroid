@@ -1,0 +1,72 @@
+# S23 Ultra: stability and frame pacing
+
+## Release gates
+
+1. Cold and warm boot: a real panel frame, home-ready and a healthy compositor;
+   a marker or a surviving Android process alone is not enough.
+2. Repeat gestures, opening/closing Control Center and notification center,
+   app switching, Settings, keyboard, sleep/wake. Record actual backboardd and
+   SpringBoard faults separately from unrelated background service failures.
+   Initial gate: 10 consecutive cycles of each basic scenario and 30 minutes
+   of mixed interaction with no compositor restart or frozen display.
+3. No new unsupported render pipelines in the covered scenarios. Keep refusal
+   records private; use minimal owned reproductions in regression tests.
+4. Measure delivered frames, inter-frame gaps, CPU/GPU work, and memory.
+   First performance goal: 30 FPS during sustained animation, then 60 FPS
+   where the hardware and render path allow it; do not infer FPS from a
+   microbenchmark or a short gesture including an idle interval.
+5. Update in place, test both fresh and warm shader caches, keep a known-good
+   signed APK for rollback. Never clear the guest filesystem.
+
+## Baseline (2026-12-10, SM-S918B, Turnip)
+
+The alpha blend experiment (538fc15) with a fresh cache initially booted,
+but later refused destination-over on RGB10A82PXR10 and stopped delivering
+panel frames despite continuing GPU calls. Restored APK 7043405 and the
+previous shader cache; the experimental cache and logs are retained locally.
+The baseline is usable on the home screen, not a fully stable release.
+
+The phone-side tools/s23-panel-probe.py measured four home gestures, including
+an approximately 0.8 s settling interval each. 63 delivered frames over
+6.005 s total, about 10.49 frames/s; median gaps per gesture 76.55, 80.22,
+94.79, 88.95 ms, maximum observed gap 219.25 ms. No new backboardd faults
+during this short run. This measures changed frames received over the panel
+socket, not all rendered frames or physical display refresh. A second panel
+client introduces additional work. A no-frame capture is invalid, not a
+meaningful zero-FPS benchmark.
+
+## Graphics compatibility backlog (priority: correctness)
+
+| Class | Observation | Work needed |
+| --- | --- | --- |
+| Shader cache | ColorWrites regression on update | Versioned artifacts (e9907cc, tested on host; upgrade validation pending) |
+| BGR10 XR source-over | Low dual-source limit | Candidate 538fc15, needs full graphics regression |
+| TwoPlaneBlend | Destination-over reads destination alpha from separate plane | Ordered read of both planes, correct RGB and alpha equations; owned reference fixtures |
+| FetchedAttachment | luma_boost draw refused | Inspect target usage, stand-in and feedback-loop/shadow-copy support; reproduce before extending |
+| XR storage | backdrop_capture_compute_tile rejects storage element | Verify view formats, read/write semantics and conversion path |
+| Display liveness | No panel frames after compositor restart | Reproduce restart and verify fresh scanout ownership/notification; separate sleeping panel from freeze |
+| Background services | MobileInstallationHelperService credential-restoration abort | Audit guest setugid semantics; do not count as a compositor fault |
+
+No fake Vulkan limits or silent skipping of critical draws. A split-plane
+blend cannot treat destination alpha as one: it changes the equation.
+Validate synthetic regressions and grouped changes before installing
+another experimental build.
+
+## Output optimization
+
+XR10 conversion now uses four ARM NEON lanes with a scalar tail and unaligned
+row support. Tests compare every 10-bit code in each channel, padding bits,
+and varied row lengths against the scalar reference. On S23 Ultra, 40
+1170x2532 conversions averaged 2.340 ms scalar vs 1.699 ms vectorized
+(1.38x); this excludes hashing, GPU synchronization, socket copies and
+Android presentation. Host tests and Android kernel compilation passed.
+The panel hashes converted pixels with four independent accumulators;
+padding-only changes need not send a frame. End-to-end timing and liveness
+with the new kernel are not yet tested.
+
+Next: prioritize missing blend/fetch functionality and scanout recovery,
+then profile GPU-host submission waits and per-frame transfers. At this
+resolution a raw RGBA frame is approximately 11.85 MB; at 60 FPS the raw
+payload alone is approximately 711 MB/s. Avoid unnecessary copies, and
+investigate a shared-buffer presentation path before trying to raise the
+frame rate cap.

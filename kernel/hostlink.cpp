@@ -140,11 +140,21 @@ uint64_t scan(std::vector<uint8_t>* out, uint32_t* width, uint32_t* height) {
     if (p.pixel_format == kXR10Format) {
       // The panel is an opaque SDR output. XR code 384 is black, 894 is
       // white; the separate alpha plane is deliberately not displayed.
-      for (; x < p.width; ++x, s += 4, d += 4) {
+      xr10_row(s, d, p.width);
+      // Hash the displayed pixels (not the unused two padding bits).
+      // Four independent accumulators keep the hash off a single dependency chain.
+      for (; x + 4 <= p.width; x += 4, d += 16) {
+        uint32_t px[4];
+        memcpy(px, d, sizeof px);
+        h0 = (h0 ^ px[0]) * kPrime;
+        h1 = (h1 ^ px[1]) * kPrime;
+        h2 = (h2 ^ px[2]) * kPrime;
+        h3 = (h3 ^ px[3]) * kPrime;
+      }
+      for (; x < p.width; ++x, d += 4) {
         uint32_t px;
-        memcpy(&px, s, 4);
+        memcpy(&px, d, 4);
         h0 = (h0 ^ px) * kPrime;
-        xr10_to_rgba8(px, d);
       }
       continue;
     }
