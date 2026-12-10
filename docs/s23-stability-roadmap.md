@@ -809,3 +809,62 @@ ADB remains unavailable; app-UID qualification of 26.3.2 is pending.
 Next: extend negative and write-only binding tests and two-plane
 IOSurface storage/synchronization contracts, then enable supported
 creation only after the driver and real guest gates.
+
+### CP2: in-place XR10 surface storage integration gate
+
+The native compute path now has a test-only route for an XR10 texture
+over the two disjoint planes of an ordinary Shared buffer, the same
+two-plane representation used by the guest's IOSurface creation path.
+The RGB plan takes formatless storage and the R8 alpha texture uses its
+normal identity storage view. The separately mapped sampled alpha view
+is retained, and the parent texture owns both descriptor elements.
+Both images remain in GENERAL and have the same buffer hazard id.
+The existing command/host coherence path covers the whole Shared
+buffer. No new synchronization shortcut or copy is introduced.
+
+Before binding either image, independently query both linear storage
+plans and exact fit (including pitch, alignment, memory type and
+dedicated allocation requirements). Check full allocation ranges
+against the buffer length and against each other, not just logical
+texel spans. Restrict the candidate to 2D XR10 of one level, sample and
+slice, default swizzle, explicitly ShaderRead | ShaderWrite, ordinary
+Shared memory and both planes in place. Refuse overlaps, invalid pitch,
+out-of-range spans, imports, Managed copies and nonmatching linear
+layouts. Public new_ycbcr_texture still passes false: no new capability
+is exposed to the guest yet. Existing ordinary two-plane construction
+and rendering remain unchanged.
+
+New hardware test split_storage_surface_in_place_compute checks direct
+GPU writes into the consumer's original buffer with distinct pitched
+planes, partial coverage preserving untouched pixels, full overwrite,
+sampled reads, subsequent host modifications, guard bytes outside
+both bound image ranges, no copy-count increase and resource retirement.
+Each invocation checks the initial content and three phases for each
+of float4 and half4 (3584 pixel positions, exact RGB word and alpha
+byte readback plus decoded sampled values). Invalid overlapping,
+wrong-pitch and out-of-range plane layouts are rejected before creating
+textures or consuming descriptor slots. The test only checks guard
+bytes outside the full bound ranges; padding inside is not claimed
+to have defined contents.
+
+On SM-S918B both Turnip versions use RGB/alpha pitches 256/64 bytes,
+offsets 65536/135168 and separate 4096-byte bound ranges in this test.
+Final test: six of six full invocations passed on each of 26.0.6
+and 26.3.2, with validation active, synchronization validation
+requested and no compression override. The new driver passed the
+full six-test split_storage_gpu group; both drivers passed both
+ordered-rendering regressions. Android ARM64 test and non-test
+runtime builds passed. Logs: surface-storage-logs. The old driver's
+independent intermittent transfer failure is still open.
+
+Guest bridge inspection confirms RtBuffer::new_texture_over_surface_plane
+uses ycbcr_texture -> Buffer::new_ycbcr_texture for XR10 plane zero.
+Guest pages may be pointer imports, dma-buf imports or rt-owned copies;
+this run tests the rt-owned Shared-buffer in-place image representation,
+not actual guest memory or the app UID. Before production activation,
+qualify copied and imported plane ownership/writeback, including the
+fact that Overs::before reaches both planes but Overs::after currently
+marks only the named texture written. In-place pairs share the same
+buffer id; copied/mixed pairs need a separate exact-span writeback
+contract. Render-target/write combinations and write-only creation
+also remain gated. No APK updated or driver installed; ADB unavailable.

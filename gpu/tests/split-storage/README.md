@@ -160,3 +160,17 @@ The candidate allocation remains internal to tests; this is not a
 public capability switch. No UBWC override is needed for this test on
 the tested drivers. The original independent transfer instability
 on 26.0.6 is not resolved by these results.
+
+### In-place two-plane surface regression
+
+Run the same validated environment and four AIR fixtures as for the
+native compute encoder test:
+
+    ./runtime-test split_storage_surface_in_place_compute --nocapture --test-threads=1
+
+Require both float and half cases to report partial/full writes,
+sampled read, host update, raw planes and guards passed. The test
+qualifies actual linear pitches and image allocation ranges, checks
+zero copies and zero live texture/descriptor gauges after retirement.
+A SKIPPED result is not a pass of the surface gate. Imports, copied
+plane images and actual guest IOSurface memory are not qualified here.

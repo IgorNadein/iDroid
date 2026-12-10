@@ -2550,7 +2550,7 @@ index 59e3f0b259958cbc637cfb64d3b5c37996331fc5..7147441b2b017d30f46503c2bb13453b
 +    assert_eq!(plane_read_usage(sampled, false, true, false, |_| true).as_raw(), sampled.as_raw());
 +}
 diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
-index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..66486102cb56a993c60bf5a50ba39a8ea67deecd 100644
+index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..bbf5c96c05bbcab0f11fe13dcf2221bae2d90964 100644
 --- a/crates/metal2vulkan-runtime/src/texture.rs
 +++ b/crates/metal2vulkan-runtime/src/texture.rs
 @@ -2066,6 +2066,7 @@ impl Device {
@@ -2561,6 +2561,15 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..66486102cb56a993c60bf5a50ba39a8e
                      )
                  }?;
                  Some((index, owner))
+@@ -2140,7 +2141,7 @@ impl Device {
+             unsafe { in_place_fit(core, d, &shape, plan, over.bind) }
+         });
+         match fit {
+-            Ok(()) => Ok(None),
++            Ok(_) => Ok(None),
+             Err(Unmade::Unfit(cause)) => Ok(Some(cause)),
+             Err(Unmade::Failed(error)) => Err(error),
+         }
 @@ -2155,7 +2156,7 @@ impl Device {
          source: Source<'_>,
          fence: Option<&mut dyn RestoreFence>,
@@ -2578,7 +2587,7 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..66486102cb56a993c60bf5a50ba39a8e
      ) -> Result<Texture, Error> {
          let d = *descriptor;
          let (shape, mut plan, usage) = self.prepare(&d)?;
-@@ -2182,6 +2184,23 @@ impl Device {
+@@ -2182,6 +2184,27 @@ impl Device {
              Reach::Views => None,
          };
          let core = self.core();
@@ -2586,8 +2595,12 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..66486102cb56a993c60bf5a50ba39a8e
 +        // feedback, IOSurface and driver qualification are complete.
 +        // No public creation path passes true.
 +        let split_alpha = if split_test {
-+            assert!(cfg!(test) && answered.is_none() && matches!(source, Source::Plain));
-+            assert!(index.is_some() && d.storage_mode == StorageMode::Private);
++            assert!(cfg!(test) && index.is_some());
++            assert!(match (&source, &answered) {
++                (Source::Plain, None) => d.storage_mode == StorageMode::Private,
++                (Source::Over(.., Unplaced::Refuse), Some(_)) => d.storage_mode == StorageMode::Shared,
++                _ => false,
++            });
 +            assert!(!usage.intersects(TextureUsage::RENDER_TARGET | TextureUsage::PIXEL_FORMAT_VIEW));
 +            let (rgb, alpha) = split_storage_plans(core, &d, &shape, usage, plan)
 +                .ok_or(Error::Unsupported(Gap::TextureFormat {
@@ -2602,7 +2615,7 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..66486102cb56a993c60bf5a50ba39a8e
          // A texture of a format with a second plane that shaders read or a pass renders holds the
          // plane in an image of its own ([`Image`]'s `plane`), made first, so that it frees itself
          // where the texture's own image fails: none lies over a buffer's bytes, where the plane is
-@@ -2190,7 +2209,7 @@ impl Device {
+@@ -2190,7 +2213,7 @@ impl Device {
          // (`planed_end`, from the range's first byte).
          let mut planed_end = None;
          plane_read(&d, &plan)?;
@@ -2611,16 +2624,20 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..66486102cb56a993c60bf5a50ba39a8e
              Some(_) if answered.is_some() => None,
              Some(_) if matches!(source, Source::Over(..)) => {
                  return Err(Error::Unsupported(Gap::TextureOverBuffer {
-@@ -2522,6 +2541,8 @@ impl Device {
+@@ -2522,6 +2545,12 @@ impl Device {
                      .and_then(|plane| plane.sampled.map(|view| (view, plane.home)))
              });
          let two_plane = index.is_some() && plane.is_some();
-+        let plane_storage = image.plane.as_ref().and_then(|p| p.storage);
-+        debug_assert!(plane_storage.is_none() || split_test);
++        let plane_storage = if split_test {
++            answered.as_ref().and_then(|a| a.planes.plane.inner.imaged().storage)
++                .or_else(|| image.plane.as_ref().and_then(|p| p.storage))
++        } else {
++            None
++        };
          // The texture's elements of set 1, written as it takes its index; a refusal frees the
          // image as `image` drops.
          let index = match index {
-@@ -2540,6 +2561,7 @@ impl Device {
+@@ -2540,6 +2569,7 @@ impl Device {
                          index,
                          (element, storage, plane),
                          looped,
@@ -2628,7 +2645,7 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..66486102cb56a993c60bf5a50ba39a8e
                      )
                  }?;
                  Some((index, owner))
-@@ -2798,6 +2820,8 @@ struct Plan {
+@@ -2798,6 +2828,8 @@ struct Plan {
      /// query makes the plane with the sampled and feedback usages at the texture's extent
      /// ([`planned`]).
      plane_loop: bool,
@@ -2637,7 +2654,7 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..66486102cb56a993c60bf5a50ba39a8e
  }
  
  impl Plan {
-@@ -2923,6 +2947,9 @@ impl Plan {
+@@ -2923,6 +2955,9 @@ impl Plan {
          if looped {
              usage |= vk::ImageUsageFlags::ATTACHMENT_FEEDBACK_LOOP_EXT;
          }
@@ -2647,7 +2664,7 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..66486102cb56a993c60bf5a50ba39a8e
          Plan {
              format,
              usage,
-@@ -3246,7 +3273,10 @@ fn check_over(
+@@ -3246,7 +3281,10 @@ fn check_over(
      // attachment (`Plan::linear_inputs`); else a pass that attaches it takes the no inputs form.
      let renders = plan.aspects == vk::ImageAspectFlags::COLOR
          && plan.usage.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT);
@@ -2659,7 +2676,7 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..66486102cb56a993c60bf5a50ba39a8e
          plan.linear_inputs = true;
          plan.linear_inputs = fits(linear_extent(core, shape, plan, laid.handle()));
      }
-@@ -3843,15 +3873,24 @@ fn planned(
+@@ -3843,15 +3881,24 @@ fn planned(
      // renders it in, in place of the attachment layout. Else a pass that attaches it takes the no
      // inputs form.
      let input = vk::ImageUsageFlags::INPUT_ATTACHMENT;
@@ -2687,7 +2704,7 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..66486102cb56a993c60bf5a50ba39a8e
              plan.home = vk::ImageLayout::GENERAL;
          }
      }
-@@ -3882,12 +3921,97 @@ fn planned(
+@@ -3882,12 +3929,97 @@ fn planned(
              plan.plane_loop = fits(&core.image_format_properties(&info));
          }
      }
@@ -2777,15 +2794,15 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..66486102cb56a993c60bf5a50ba39a8e
 +            return None;
 +        }
 +    }
-+    // Existing feedback sampling must be reworked for GENERAL-home alpha
-+    // planes before production use; the pair is not yet a Texture object.
++    // Existing feedback sampling still needs qualification for GENERAL-home
++    // alpha planes before enabling render-target storage usage.
 +    Some((color, alpha))
 +}
 +
  /// Whether a format held so gives Metal's values through its view, with no conversion in the
  /// shader but the one every identity function makes where a texture's word names it: an
  /// extended-range format held as the UNORM codes of its bits (`ExtendedRangeUnorm`), whose
-@@ -4171,6 +4295,7 @@ fn form(core: &Core, d: &TextureDescriptor, usage: TextureUsage) -> Result<Plan,
+@@ -4171,6 +4303,7 @@ fn form(core: &Core, d: &TextureDescriptor, usage: TextureUsage) -> Result<Plan,
          linear_loop: false,
          linear_inputs: false,
          plane_loop: false,
@@ -2793,7 +2810,7 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..66486102cb56a993c60bf5a50ba39a8e
      })
  }
  
-@@ -4417,7 +4542,7 @@ fn second_plane(
+@@ -4417,7 +4550,7 @@ fn second_plane(
      size_within(shape.extent, shape.layers, &properties)?;
      // SAFETY: the device is live, and its image format query makes the plan's image over the
      // shape.
@@ -2802,7 +2819,7 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..66486102cb56a993c60bf5a50ba39a8e
          unsafe { make(core, d, shape, plan, bind) }.map_err(|unmade| unmade.error(d))?;
      core.counters.rise(Gauge::Textures);
      let plane = Arc::new(Image {
-@@ -4426,7 +4551,7 @@ fn second_plane(
+@@ -4426,7 +4559,7 @@ fn second_plane(
          backing,
          bytes,
          sampled,
@@ -2811,7 +2828,7 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..66486102cb56a993c60bf5a50ba39a8e
          home: plan.home,
          attachment_reads: false,
          shadowing: None,
-@@ -4468,7 +4593,13 @@ fn without_loop_where_unfit<T>(
+@@ -4468,7 +4601,13 @@ fn without_loop_where_unfit<T>(
      plan: &mut Plan,
      mut attempt: impl FnMut(&Plan) -> Result<T, Unmade>,
  ) -> Result<T, Unmade> {
@@ -2826,7 +2843,38 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..66486102cb56a993c60bf5a50ba39a8e
      if matches!(made, Err(Unmade::Unfit(_))) && (plan.linear_loop || plan.linear_inputs) {
          plan.linear_loop = false;
          plan.linear_inputs = false;
-@@ -4692,6 +4823,9 @@ enum Unplaced {
+@@ -4555,7 +4694,8 @@ unsafe fn unfit(
+ 
+ /// Why the device's linear image of `bind`, a [`Bind::InPlace`], does not lie as the texture's
+ /// bytes do, as [`make`] finds it ([`unfit`]): the image is made as `make` makes it, read and
+-/// destroyed, never bound. `Ok` where it lies there.
++/// destroyed, never bound. `Ok` with its full memory requirement size where
++/// it lies there (zero for a bind that is not in place).
+ ///
+ /// # Safety
+ ///
+@@ -4566,9 +4706,9 @@ unsafe fn in_place_fit(
+     shape: &Shape,
+     plan: &Plan,
+     bind: Bind,
+-) -> Result<(), Unmade> {
++) -> Result<u64, Unmade> {
+     let Bind::InPlace { handle, .. } = bind else {
+-        return Ok(());
++        return Ok(0);
+     };
+     let device = &core.device;
+     let mut list = plan.format_list();
+@@ -4596,7 +4736,7 @@ unsafe fn in_place_fit(
+     unsafe { device.destroy_image(image, None) };
+     match cause {
+         Some(cause) => Err(Unmade::Unfit(cause)),
+-        None => Ok(()),
++        None => Ok(requirements.size),
+     }
+ }
+ 
+@@ -4692,6 +4832,9 @@ enum Unplaced {
  enum Bind {
      /// A place in a texture block, or memory of its own.
      Pooled,
@@ -2836,7 +2884,7 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..66486102cb56a993c60bf5a50ba39a8e
      /// A linear image, made preinitialized (made undefined for the import `handle`, where the
      /// memory is an import's), at `at` in a block at `base` in the allocation `memory`, of type
      /// `memory_type` and of `block_len` bytes, where the device lays its rows `bytes_per_row`
-@@ -4863,6 +4997,8 @@ impl Made {
+@@ -4863,6 +5006,8 @@ impl Made {
          let info = match bind {
              Bind::InPlace { handle, .. } => linear_info(info, plan, handle, &mut external),
              Bind::Pooled | Bind::Heap { .. } => info,
@@ -2845,7 +2893,7 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..66486102cb56a993c60bf5a50ba39a8e
          };
          let started = crate::host_time();
          // SAFETY: the caller's contract: the device makes such an image.
-@@ -5910,6 +6046,9 @@ impl Texture {
+@@ -5910,6 +6055,9 @@ impl Texture {
          let inner = &self.inner;
          let p = &inner.descriptor;
          let gap = |kind| Err(Error::Unsupported(Gap::TextureView { kind }));
@@ -2855,7 +2903,7 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..66486102cb56a993c60bf5a50ba39a8e
          // Metal answers nil for every view of a memoryless texture.
          if p.storage_mode == StorageMode::Memoryless {
              return Err(Error::Refused(Refusal::MemorylessView));
-@@ -6185,6 +6324,7 @@ impl Texture {
+@@ -6185,6 +6333,7 @@ impl Texture {
                          index,
                          (element, storage, plane_element),
                          looped,
@@ -2863,7 +2911,7 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..66486102cb56a993c60bf5a50ba39a8e
                      )
                  }?;
                  Some((index, owner))
-@@ -7621,7 +7761,9 @@ pub(crate) trait TextureObject {
+@@ -7621,7 +7770,9 @@ pub(crate) trait TextureObject {
          let d = &self.object().descriptor;
          let written =
              usage_taken(d).contains(TextureUsage::SHADER_WRITE) && !multisampled(d.texture_type);
@@ -2874,7 +2922,7 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..66486102cb56a993c60bf5a50ba39a8e
          (written && !stored).then_some(d.pixel_format)
      }
  
-@@ -7652,6 +7794,17 @@ pub(crate) trait TextureObject {
+@@ -7652,6 +7803,18 @@ pub(crate) trait TextureObject {
          self.object().two_plane
      }
  
@@ -2886,13 +2934,23 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..66486102cb56a993c60bf5a50ba39a8e
 +            && inner.view.is_none()
 +            && inner.descriptor.pixel_format == PixelFormat::RGB10A82PXR10
 +            && inner.imaged().storage.is_some()
-+            && inner.imaged().plane.as_ref().is_some_and(|p| p.storage.is_some())
++            && (inner.imaged().plane.as_ref().is_some_and(|p| p.storage.is_some())
++                || inner.alpha_plane().is_some_and(|p| p.inner.imaged().storage.is_some()))
 +    }
 +
      /// Where it has a storage element the device cannot write without a format: a texture buffer
      /// whose format's buffer features lack `VK_FORMAT_FEATURE_2_STORAGE_WRITE_WITHOUT_FORMAT_BIT`
      /// ([`Texels`]' `writes`). An image has a storage view only where its format has the bit
-@@ -8410,7 +8563,7 @@ impl Buffer {
+@@ -8344,7 +8507,7 @@ impl Buffer {
+         let d = self.over_descriptor(descriptor);
+         let pf = d.pixel_format;
+         if formats::second_plane(pf).is_some() {
+-            return self.over_two_planes(&d, index, planes);
++            return self.over_two_planes(&d, index, planes, false);
+         }
+         let gap = || {
+             Error::Unsupported(Gap::TextureFormat {
+@@ -8410,7 +8573,7 @@ impl Buffer {
          let (offset, bytes_per_row) = planes[0];
          let over = Source::Over(self, offset, bytes_per_row, Unplaced::Copy);
          let reach = Reach::Index(index);
@@ -2901,16 +2959,107 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..66486102cb56a993c60bf5a50ba39a8e
      }
  
      /// [`Buffer::new_ycbcr_texture`] of `d`, of a format with a second plane of its own
-@@ -8484,7 +8637,7 @@ impl Buffer {
+@@ -8430,9 +8593,10 @@ impl Buffer {
+         d: &TextureDescriptor,
+         index: Option<u32>,
+         planes: [(u64, u64); 2],
++        split_test: bool,
+     ) -> Result<Texture, Error> {
+         let taken = usage_taken(d);
+-        if taken.contains(TextureUsage::SHADER_WRITE)
++        if (taken.contains(TextureUsage::SHADER_WRITE) && !split_test)
+             || d.texture_type != TextureType::Type2D
+             || d.mipmap_level_count != 1
+             || d.sample_count != 1
+@@ -8444,15 +8608,73 @@ impl Buffer {
+         }
+         let device = self.device();
+         // The texture's own refusals come before its alpha plane is made.
+-        let (shape, plan, _) = device.prepare(d)?;
++        let (shape, mut plan, _) = device.prepare(d)?;
+         plane_read(d, &plan)?;
+         let alpha = TextureDescriptor {
+             pixel_format: PixelFormat::R8Unorm,
+-            usage: taken & (TextureUsage::SHADER_READ | TextureUsage::RENDER_TARGET),
++            usage: taken & (TextureUsage::SHADER_READ | TextureUsage::RENDER_TARGET
++                | if split_test {
++                    TextureUsage::SHADER_WRITE
++                } else {
++                    TextureUsage::empty()
++                }),
+             swizzle: TextureSwizzleChannels::DEFAULT,
+             ..*d
+         };
+-        let alpha = self.texture_over(&alpha, Reach::Views, planes[1], Unplaced::Copy, None)?;
++        let unplaced = if split_test {
++            // First qualify the simple in-place Shared-buffer surface. Do not
++            // silently fall back to copied planes or imports: those need
++            // their own two-plane writeback / external ownership contracts.
++            assert!(cfg!(test));
++            let (block, copy) = self.held();
++            let gap = || Error::Unsupported(Gap::TextureOverBuffer { pixel_format: d.pixel_format });
++            if d.pixel_format != PixelFormat::RGB10A82PXR10
++                || taken != (TextureUsage::SHADER_READ | TextureUsage::SHADER_WRITE)
++                || d.storage_mode != StorageMode::Shared
++                || index.is_none()
++                || copy.is_some()
++                || block.memory.own.is_some()
++            {
++                return Err(gap());
++            }
++            let core = device.core();
++            let (rgb, _) = split_storage_plans(core, d, &shape, taken, plan).ok_or_else(gap)?;
++            plan = rgb;
++            let (ashape, mut ap, au) = device.prepare(&alpha)?;
++            // Independently check both exact physical storage plans and
++            // their whole bound memory ranges, before binding either image.
++            let check = |pd: &TextureDescriptor, sh: &Shape, p: &mut Plan, usage,
++                         (offset, row): (u64, u64)| -> Result<std::ops::Range<u64>, Error> {
++                let features = core.format_features(p.format).0;
++                let storage = vk::FormatFeatureFlags2::STORAGE_IMAGE
++                    | vk::FormatFeatureFlags2::STORAGE_WRITE_WITHOUT_FORMAT;
++                if !p.storage || !features.contains(storage) {
++                    return Err(gap());
++                }
++                let laid = check_over(core, pd, sh, p, self, offset, row)?
++                    .map_err(|cause| Error::Refused(Refusal::TextureNotInPlace { cause }))?;
++                let over = over_bind(core, pd, usage, p, self, (offset,row), Some(laid));
++                // SAFETY: check_over qualified the linear usage and extent;
++                // in_place_fit creates an unbound image and checks its fit.
++                let size = unsafe { in_place_fit(core, pd, sh, p, over.bind) }
++                    .map_err(|e| match e {
++                        Unmade::Unfit(cause) => Error::Refused(Refusal::TextureNotInPlace { cause }),
++                        Unmade::Failed(error) => error,
++                    })?;
++                let end = offset.checked_add(size).filter(|&end| end <= self.length())
++                    .ok_or_else(gap)?;
++                Ok(offset..end)
++            };
++            let rgb_range = check(d, &shape, &mut plan, taken, planes[0])?;
++            let alpha_range = check(&alpha, &ashape, &mut ap, au, planes[1])?;
++            if rgb_range.start < alpha_range.end && alpha_range.start < rgb_range.end {
++                return Err(gap());
++            }
++            Unplaced::Refuse
++        } else {
++            Unplaced::Copy
++        };
++        let alpha = self.texture_over(&alpha, Reach::Views, planes[1], unplaced, None)?;
+         let image = alpha.inner.imaged();
+         let mapped = plan.second_of(d).and_then(|second| second.sampled);
+         let element = match (mapped, image.sampled) {
+@@ -8483,8 +8705,8 @@ impl Buffer {
+             }),
          };
          let (offset, bytes_per_row) = planes[0];
-         let over = Source::Over(self, offset, bytes_per_row, Unplaced::Copy);
+-        let over = Source::Over(self, offset, bytes_per_row, Unplaced::Copy);
 -        device.texture_answered(d, Reach::Index(index), over, None, Some(answered))
-+        device.texture_answered(d, Reach::Index(index), over, None, Some(answered), false)
++        let over = Source::Over(self, offset, bytes_per_row, unplaced);
++        device.texture_answered(d, Reach::Index(index), over, None, Some(answered), split_test)
      }
  
      /// No Metal counterpart, as Metal makes every texture over a buffer in place: whether
-@@ -9162,7 +9315,7 @@ impl Device {
+@@ -9162,7 +9384,7 @@ impl Device {
              format: plan.format,
              usage: plan.linear_usage(),
              looped: plan.reads_attachments() && self.core().feedback_loop,
@@ -2919,7 +3068,7 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..66486102cb56a993c60bf5a50ba39a8e
                  && plan.aspects == vk::ImageAspectFlags::COLOR
                  && plan.usage.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT),
              view_formats: plan.view_formats.clone(),
-@@ -9306,6 +9459,7 @@ impl Device {
+@@ -9306,6 +9528,7 @@ impl Device {
                          index,
                          (element, storage, None),
                          looped,
@@ -2927,7 +3076,7 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..66486102cb56a993c60bf5a50ba39a8e
                      )
                  }?;
                  Some((index, owner))
-@@ -9375,3 +9529,74 @@ impl Texture {
+@@ -9375,3 +9598,74 @@ impl Texture {
          }
      }
  }
@@ -4172,10 +4321,10 @@ index d5e80b66a3f53ef96e97807b8b9383c8e61df177..873ab45385cbe79db09946f62b1a2c5a
 +}
 diff --git a/crates/metal2vulkan-runtime/src/texture/split_storage_gpu.rs b/crates/metal2vulkan-runtime/src/texture/split_storage_gpu.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..7f837e326012a6c436658befd17f8373b2f32abc
+index 0000000000000000000000000000000000000000..b207acc174954de68be4d76ef388bd0f909e7c90
 --- /dev/null
 +++ b/crates/metal2vulkan-runtime/src/texture/split_storage_gpu.rs
-@@ -0,0 +1,808 @@
+@@ -0,0 +1,1127 @@
 +//! Hardware test of translated AIR with real split XR10 storage images.
 +//! The ordinary texture creation/dispatch refusal remains in place.
 +
@@ -4982,6 +5131,325 @@ index 0000000000000000000000000000000000000000..7f837e326012a6c436658befd17f8373
 +                "{name}: native encoder half={half}: {N} RGB words and alpha bytes match; two distinct serial writes, reads, rebind, refusals and retirement passed"
 +            );
 +        }
++    });
++}
++
++/// Shared-buffer IOSurface representation: two linear images alias the
++/// exact bytes supplied by the consumer, not two private stand-in images.
++/// Both allocation ranges must fit and be disjoint before either is bound.
++#[test]
++fn split_storage_surface_in_place_compute() {
++    use crate::tests::draw::on_device::{Buffers, run};
++    use crate::{ComputePipelineDescriptor, DispatchType, FunctionDescriptor, StageSource};
++    use metal2vulkan::metal::format::{ExtendedRange, YCbCrMatrix, YCbCrRange};
++    use metal2vulkan_devtools::llvm_assemble_text;
++    const W: u32 = 32;
++    const H: u32 = 16;
++    const N: usize = (W * H) as usize;
++    const GUARD: u64 = 65536;
++    let load = |name: &str, source: &str| {
++        let bc = if let Some(dir) = std::env::var_os("M2V_TEST_SPLIT_AIR_DIR") {
++            std::fs::read(std::path::Path::new(&dir).join(format!("{name}.bc")))
++                .expect("staged AIR")
++        } else {
++            llvm_assemble_text(source).expect("assemble AIR")
++        };
++        crate::Library::from_air(&bc).expect("AIR library")
++    };
++    let readers = load(
++        "fpv_swizzled_reads",
++        include_str!(
++            "../../../metal2vulkan-validation/fixtures/public/engine/fpv_swizzled_reads.ll"
++        ),
++    );
++    let writers = [
++        load(
++            "s23_split_storage_float",
++            include_str!(
++                "../../../metal2vulkan-validation/fixtures/public/engine/s23_split_storage_float.ll"
++            ),
++        ),
++        load(
++            "s23_split_storage_half",
++            include_str!(
++                "../../../metal2vulkan-validation/fixtures/public/engine/s23_split_storage_half.ll"
++            ),
++        ),
++    ];
++    let overwrite = load(
++        "s23_split_storage_overwrite",
++        include_str!(
++            "../../../metal2vulkan-validation/fixtures/public/engine/s23_split_storage_overwrite.ll"
++        ),
++    );
++    each_device("split storage in-place surface", |name, _, device| {
++        let core = device.core();
++        let mut d = TextureDescriptor::new(TextureType::Type2D, PixelFormat::RGB10A82PXR10, W, H);
++        d.storage_mode = StorageMode::Shared;
++        d.usage = TextureUsage::SHADER_WRITE | TextureUsage::SHADER_READ;
++        let (shape, plan, usage) = device.prepare(&d).expect("plan");
++        let Some((rgb, _)) = split_storage_plans(core, &d, &shape, usage, plan) else {
++            println!("{name}: SKIPPED: split storage plan unavailable");
++            return;
++        };
++        let ad = TextureDescriptor {
++            pixel_format: PixelFormat::R8Unorm,
++            ..d
++        };
++        let (ashape, ap, _) = device.prepare(&ad).expect("alpha plan");
++        let Some((rp, rs, ra)) = linear_layout(core, &d, &shape, &rgb) else {
++            println!("{name}: SKIPPED: no linear RGB layout");
++            return;
++        };
++        let Some((apitch, asize, aa)) = linear_layout(core, &ad, &ashape, &ap) else {
++            println!("{name}: SKIPPED: no linear alpha layout");
++            return;
++        };
++        let at = [
++            GUARD.next_multiple_of(ra.max(aa)),
++            (GUARD.next_multiple_of(ra.max(aa)) + rs + GUARD).next_multiple_of(aa),
++        ];
++        let rows = [rp, apitch];
++        let len = at[1] + asize + GUARD;
++        let block = device
++            .take_block(MemoryClass::Shared, len)
++            .expect("surface block");
++        let buffer = device
++            .new_buffer(block.id, 0, len, None)
++            .expect("surface buffer");
++        let planes = [(at[0], rows[0]), (at[1], rows[1])];
++        let _indices = device
++            .grant_indices(crate::IndexClass::Texture, 1, 1)
++            .expect("texture index");
++        let make_state = |lib: &crate::Library, entry| {
++            let desc = ComputePipelineDescriptor::new(StageSource::Function(
++                FunctionDescriptor::new(lib.function(entry).expect("entry")),
++            ));
++            device
++                .new_compute_pipeline_state(&desc, |samplers| Ok(vec![0; samplers.len()]))
++                .expect("pipeline")
++        };
++        let reader = make_state(&readers, "fpv_swz_read");
++        let overwrite = make_state(&overwrite, "k");
++        let coords: Vec<u8> = (0..H)
++            .flat_map(|y| (0..W).map(move |x| [x, y]))
++            .flatten()
++            .flat_map(u32::to_le_bytes)
++            .collect();
++        let mut buffers = Buffers::new(&device);
++        let coords = buffers.of(&device, &coords);
++        let out = buffers.of(&device, &vec![0; N * 16]);
++        let queue = device.new_command_queue(4).expect("queue");
++        let form = ExtendedRange::Planes { srgb: false };
++        let codes = |v: [f32; 4]| {
++            std::array::from_fn::<_, 4, _>(|c| form.write_code(v[c], c == 3).unwrap())
++        };
++        let word = |c: [u32; 4]| (c[0] << 20) | (c[1] << 10) | c[2];
++        let initial = codes([0.25, -0.25, 0.5, 0.75]);
++        let cpu = codes([0.5, 0.25, -0.25, 0.5]);
++        let p = buffer.contents().expect("mapped surface").as_ptr();
++        let offsets = |x: u32, y: u32| {
++            [
++                (at[0] + u64::from(y) * rp + u64::from(x) * 4) as usize,
++                (at[1] + u64::from(y) * apitch + u64::from(x)) as usize,
++            ]
++        };
++        let fill = |values: [u32; 4]| {
++            // SAFETY: all commands using the buffer have completed, and
++            // the two disjoint planes lie within its Shared memory.
++            unsafe {
++                for y in 0..H {
++                    for x in 0..W {
++                        let [r, a] = offsets(x, y);
++                        std::ptr::copy_nonoverlapping(
++                            word(values).to_le_bytes().as_ptr(),
++                            p.add(r),
++                            4,
++                        );
++                        *p.add(a) = values[3] as u8;
++                    }
++                }
++            }
++        };
++        let verify = |phase: &str, expected: &dyn Fn(u32, u32) -> [u32; 4], raw: bool| {
++            // SAFETY: completion of the command establishes host visibility.
++            let decoded = unsafe {
++                std::slice::from_raw_parts(out.contents().unwrap().as_ptr().cast::<f32>(), N * 4)
++            };
++            for y in 0..H {
++                for x in 0..W {
++                    let c = expected(x, y);
++                    let i = (y * W + x) as usize;
++                    if raw {
++                        let [r, a] = offsets(x, y);
++                        let rgb = unsafe {
++                            u32::from_le_bytes(
++                                std::slice::from_raw_parts(p.add(r), 4).try_into().unwrap(),
++                            )
++                        };
++                        let alpha = unsafe { *p.add(a) };
++                        assert_eq!(rgb, word(c), "{name}: {phase} RGB {x},{y}");
++                        assert_eq!(alpha, c[3] as u8, "{name}: {phase} alpha {x},{y}");
++                    }
++                    for ch in 0..4 {
++                        let expected = if ch == 3 {
++                            c[ch] as f32 / 255.
++                        } else {
++                            (c[ch].min(1022) as f32 - 384.) / 510.
++                        };
++                        assert!(
++                            (decoded[i * 4 + ch] - expected).abs()
++                                < if ch == 3 { 1e-6 } else { 0.002 },
++                            "{name}: {phase} channel {ch} {x},{y}: {} != {expected}",
++                            decoded[i * 4 + ch]
++                        );
++                    }
++                }
++            }
++        };
++        // Fill guards outside both bound ranges. The driver owns row padding.
++        unsafe { std::ptr::write_bytes(p, 0x5a, len as usize) };
++        fill(initial);
++        let conversion = (YCbCrRange::Full, YCbCrMatrix::Bt601);
++        assert!(matches!(
++            buffer.new_ycbcr_texture(&d, Some(1), planes, conversion),
++            Err(Error::Unsupported(Gap::TextureOverBuffer { .. }))
++        ));
++        // The negative tests precede allocation and must not consume the index.
++        // Overlap is checked against full image requirements, not only
++        // width * height. A wrong pitch and an out-of-range plane also fail.
++        let before = device.counters().gauges();
++        let copy_before = device.counters().metrics().over_copies;
++        assert!(matches!(
++            buffer.over_two_planes(&d, Some(1), [planes[0], (at[0], apitch)], true),
++            Err(Error::Unsupported(Gap::TextureOverBuffer { .. }))
++        ));
++        assert!(matches!(
++            buffer.over_two_planes(&d, Some(1), [planes[0], (at[1], apitch + 1)], true),
++            Err(Error::Refused(Refusal::TextureNotInPlace {
++                cause: OverCause::Pitch
++            }))
++        ));
++        assert!(
++            buffer
++                .over_two_planes(&d, Some(1), [planes[0], (len, apitch)], true)
++                .is_err()
++        );
++        let after = device.counters().gauges();
++        assert_eq!(before.textures, after.textures);
++        assert_eq!(before.descriptor_slots, after.descriptor_slots);
++        let pair = match buffer.over_two_planes(&d, Some(1), planes, true) {
++            Ok(pair) => pair,
++            Err(error) => {
++                println!("{name}: SKIPPED: in-place pair unavailable: {error}");
++                return;
++            }
++        };
++        assert!(pair.split_storage());
++        let alpha = pair.inner.alpha_plane().unwrap();
++        assert!(pair.in_place().is_some() && alpha.in_place().is_some());
++        assert!(pair.inner.imaged().home == vk::ImageLayout::GENERAL);
++        assert!(alpha.inner.imaged().home == vk::ImageLayout::GENERAL);
++        assert_eq!(pair.hazard_id(), alpha.hazard_id());
++        let images = [pair.inner.imaged(), alpha.inner.imaged()];
++        println!(
++            "{name}: linear pair rows={rows:?} offsets={at:?} bound bytes={:?}",
++            images.map(|p| p.bytes)
++        );
++        let check_guards = || {
++            for (start, end) in [
++                (0, at[0]),
++                (at[0] + images[0].bytes, at[1]),
++                (at[1] + images[1].bytes, len),
++            ] {
++                assert!(start < end);
++                // SAFETY: guards lie outside both actual bound ranges.
++                let bytes = unsafe {
++                    std::slice::from_raw_parts(p.add(start as usize), (end - start) as usize)
++                };
++                assert!(
++                    bytes.iter().all(|&b| b == 0x5a),
++                    "{name}: surface guard changed {start}..{end}"
++                );
++            }
++        };
++        let launch = |writer: Option<(&crate::ComputePipelineState, [u32; 3])>| {
++            let command = queue.command_buffer().expect("command");
++            let mut enc = command
++                .compute_command_encoder(DispatchType::Serial)
++                .expect("encoder");
++            if let Some((writer, grid)) = writer {
++                enc.set_compute_pipeline_state(writer).unwrap();
++                enc.set_texture(Some(&pair), 0).unwrap();
++                enc.dispatch_threads(grid, [8, 8, 1])
++                    .expect("write dispatch");
++            }
++            enc.set_compute_pipeline_state(&reader).unwrap();
++            enc.set_texture(Some(&pair), 0).unwrap();
++            enc.set_buffer(Some(&out), 0, 0).unwrap();
++            enc.set_buffer(Some(&coords), 0, 1).unwrap();
++            enc.dispatch_threads([N as u32, 1, 1], [32, 1, 1])
++                .expect("read dispatch");
++            enc.end_encoding();
++            run(name, &command);
++        };
++        launch(None);
++        verify("initial host content", &|_, _| initial, true);
++        for (half, lib) in [false, true].into_iter().zip(&writers) {
++            fill(initial);
++            let writer = make_state(lib, "k");
++            launch(Some((&writer, [W / 2, H / 2, 1])));
++            verify(
++                "partial write",
++                &|x, y| {
++                    if x < W / 2 && y < H / 2 {
++                        codes([
++                            x as f32 * 0.125 - 1.5,
++                            y as f32 * 0.25 - 1.,
++                            x as f32 * 0.015625 - 0.25,
++                            y as f32 * 0.125 - 0.25,
++                        ])
++                    } else {
++                        initial
++                    }
++                },
++                true,
++            );
++            check_guards();
++            launch(Some((&overwrite, [W + 3, H + 1, 1])));
++            verify(
++                "full overwrite",
++                &|x, y| {
++                    codes([
++                        x as f32 * 0.125 - 0.5,
++                        y as f32 * 0.25 - 0.5,
++                        x as f32 * 0.015625 - 0.125,
++                        y as f32 * 0.125 - 0.125,
++                    ])
++                },
++                true,
++            );
++            check_guards();
++            fill(cpu);
++            launch(None);
++            verify("subsequent host write", &|_, _| cpu, true);
++            check_guards();
++            println!(
++                "{name}: in-place surface half={half}: partial/full writes, sampled read, host update, raw planes and guards passed"
++            );
++        }
++        assert_eq!(
++            device.counters().metrics().over_copies,
++            copy_before,
++            "{name}: in-place planes must not require copies"
++        );
++        drop(pair);
++        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
++        while core.counters.gauges().textures != 0 && std::time::Instant::now() < deadline {
++            std::thread::sleep(std::time::Duration::from_millis(10));
++        }
++        assert_eq!(core.counters.gauges().textures, 0);
++        assert_eq!(core.counters.gauges().descriptor_slots, 0);
 +    });
 +}
 diff --git a/crates/metal2vulkan-validation/fixtures/public/engine/s23_split_storage_float.ll b/crates/metal2vulkan-validation/fixtures/public/engine/s23_split_storage_float.ll
