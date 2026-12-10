@@ -539,3 +539,55 @@ sampling/rendering. Test with actual translated kernels, shared and
 private memory, usage combinations including feedback, and handle
 accesses before lifting StorageElement refusals. The installed APK
 is unchanged; accumulate these foundations into the larger CP2 update.
+
+### CP2: split-plane storage phase 2 — resource and linking contracts
+
+The existing SecondPlane image symbol now links sampled images to set 2
+binding 0 as before, and the formatless float 2D single-sample,
+non-arrayed storage class to binding 1. The linker requires the optional
+storage budget and rejects incompatible classes. Compute and graphics
+pipeline creation independently refuse a storage-bank layout if the
+actual device did not create that optional bank.
+
+The index placement API now accepts a paired alpha storage view
+alongside its RGB view, with descriptor updates under the same ownership
+lock. A replacement using only sampled alpha clears the previous storage
+descriptor, and ordinary vacating clears both. A displaced owner's drop
+cannot clear its replacement's descriptors. No production texture
+placement supplies an alpha storage view yet.
+
+Added a narrowly scoped candidate optimal-image plan helper for
+RGB10A82PXR10 shader-write textures (2D, one level/sample/layer, default
+swizzle). It checks both formats' formatless-storage support and each
+image's complete usage query, retains existing sampled/render/feedback
+usage, and makes both storage views identity-mapped, with GENERAL home.
+It deliberately does not enable storage reads. Reuse the existing image
+allocation/RAII path, retaining and releasing the second-plane storage
+view where made. The helper is exercised by integration tests only,
+not normal texture creation: actual AIR lowering and the two-plane
+synchronization/feedback-layout contract must be connected first.
+
+Host linker regressions: 52/52, including alpha binding relocation and
+refusal for arrayed, multisampled, integer and insufficient-budget
+classes. Budget regression 1/1. Android ARM64 test build passed after
+using ordinary assertions for ash's non-Debug format/layout types.
+On S23 Ultra/Turnip, all three usage combinations (write-only,
+read/write usage, read/write/render usage) allocated real RGB and alpha
+images and storage views, published both under one index, replaced
+the owner with a sampled-only binding, and retired both owners.
+Descriptor slots and the reported buffer/block/command/event gauges
+returned to zero. This test records no GPU commands, so it checks
+allocation/ownership rather than readback of storage descriptors or
+the correctness of shader writes. Prior ordered fetch/blend tests
+passed (256 pixels in total), as did the optional bank lifetime test.
+Device tests still run without the Vulkan validation layer.
+
+Compiler semantics 2427 -> 2428 and runtime version 2600 -> 2601
+(version-only bump after tests). No normal StorageElement refusal
+removed. Installed APK unchanged. Next: implement the specialized AIR
+write variant using the real alpha storage resource, XR encoding and
+coordinate guards; execute translated compute writes on the candidate
+pair; then integrate actual texture creation and synchronization.
+Shared/IOSurface write paths, heap alias transitions and views remain
+pending. In particular sampled feedback for a GENERAL-home alpha
+image cannot be assumed to have its former feedback layout.

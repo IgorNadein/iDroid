@@ -715,7 +715,7 @@ index e9d61d2ac604e26ceab20e83f8e39c050ff4c751..cc2e03c2d1bd84b81f4189fa952cc326
  mod error;
  mod event;
 diff --git a/crates/metal2vulkan-runtime/src/pipeline.rs b/crates/metal2vulkan-runtime/src/pipeline.rs
-index 501fde870372321329312c40629048a296b9b5f9..4fb4d3c6ccb331f61b6eeb84f18b4cc474976339 100644
+index 501fde870372321329312c40629048a296b9b5f9..433a5d909c08d89909723e2de6c32ea1a29a2c78 100644
 --- a/crates/metal2vulkan-runtime/src/pipeline.rs
 +++ b/crates/metal2vulkan-runtime/src/pipeline.rs
 @@ -1781,10 +1781,23 @@ pub(crate) fn made_through_cache(
@@ -743,8 +743,43 @@ index 501fde870372321329312c40629048a296b9b5f9..4fb4d3c6ccb331f61b6eeb84f18b4cc4
      let pipeline = made.map_err(|(_, result)| Error::Vulkan { call, result })?[0];
      core.counters.count(Metric::PipelinesCreated);
      core.counters.rise(Gauge::Pipelines);
+@@ -2254,8 +2267,9 @@ pub(crate) fn of_the_device(set: &DescriptorSetLayout) -> bool {
+         SECOND_PLANE_SET => set.bindings.iter().all(|binding| {
+             let ty: vk::DescriptorType = binding.ty.into();
+             binding.source == BindingSource::IdentityArray
+-                && (binding.binding, ty, binding.count)
+-                    == (0, vk::DescriptorType::SAMPLED_IMAGE, crate::floor::TEXTURES)
++                && binding.count == crate::floor::TEXTURES
++                && matches!((binding.binding, ty),
++                    (0, vk::DescriptorType::SAMPLED_IMAGE) | (1, vk::DescriptorType::STORAGE_IMAGE))
+         }),
+         INPUT_ATTACHMENT_SET => set.bindings.iter().all(|binding| {
+             let ty: vk::DescriptorType = binding.ty.into();
+@@ -2276,6 +2290,12 @@ pub(crate) fn reads_input_attachments(sets: &[DescriptorSetLayout]) -> bool {
+     (sets.iter()).any(|set| set.set == INPUT_ATTACHMENT_SET && !set.bindings.is_empty())
+ }
+ 
++/// Whether a pipeline requires the optional second-plane storage binding.
++pub(crate) fn writes_second_planes(sets: &[DescriptorSetLayout]) -> bool {
++    sets.iter().any(|set| set.set == SECOND_PLANE_SET
++        && set.bindings.iter().any(|b| b.binding == 1 && b.ty == metal2vulkan::vk::DescriptorType::STORAGE_IMAGE))
++}
++
+ /// Whether a pipeline of `sets` reads set 2, the second-plane array, which only a function lowered
+ /// for a texture of a format Metal holds in two planes declares (`LoweringInputs::two_plane_slots`,
+ /// `LoweringInputs::two_plane_handles`): such a pipeline is made with the device's second layout
+@@ -2957,7 +2977,8 @@ impl Kernel {
+         let interface = interface(&pipeline, required_size, window)?;
+         // Set 2 is in a pipeline's layout only on a device that holds its layout, whose profile
+         // makes such a texture.
+-        if interface.planes && core.planes_layout.is_none() {
++        if (interface.planes && core.planes_layout.is_none())
++            || (writes_second_planes(&pipeline.layout.sets) && !core.arrays.plane_storage()) {
+             return Err(KernelInputKind::DescriptorSet);
+         }
+         let stage = pipeline.stage;
 diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
-index 63b1cdd6a74d4c71449f439f00995abbffec951f..a727d4a1269bb931ab020ee4f61841cebc3cdfcb 100644
+index 63b1cdd6a74d4c71449f439f00995abbffec951f..8aa49f0e91ce9cf8efdff3d7db75c920dd9a543c 100644
 --- a/crates/metal2vulkan-runtime/src/render.rs
 +++ b/crates/metal2vulkan-runtime/src/render.rs
 @@ -370,6 +370,8 @@ pub(crate) struct Draws {
@@ -783,17 +818,20 @@ index 63b1cdd6a74d4c71449f439f00995abbffec951f..a727d4a1269bb931ab020ee4f61841ce
      if let Some(inputs) = keys.fragment_inputs.as_mut() {
          inputs.arrayed_fetches = (0..8).filter(|&color| arrays >> color & 1 == 1).collect();
          inputs.word_bound_buffers = word_bound(Stage::Fragment, 32);
-@@ -2206,6 +2221,9 @@ impl RenderCompiled {
-         if draws.planes && core.planes_layout.is_none() {
-             return Err(draw_input(DrawInputCause::DescriptorSet));
-         }
-+        if draws.inputs && core.inputs_layout.is_none() {
+@@ -2203,7 +2218,11 @@ impl RenderCompiled {
+             draws(pipeline, window, content.made_for.0, mesh.is_some())?;
+         // Set 2 is in a pipeline's layout only on a device that holds its layout, whose profile
+         // makes such a texture.
+-        if draws.planes && core.planes_layout.is_none() {
++        if (draws.planes && core.planes_layout.is_none())
++            || (crate::pipeline::writes_second_planes(&pipeline.layout.sets) && !core.arrays.plane_storage()) {
 +            return Err(draw_input(DrawInputCause::DescriptorSet));
 +        }
++        if draws.inputs && core.inputs_layout.is_none() {
+             return Err(draw_input(DrawInputCause::DescriptorSet));
+         }
          let samples = content.samples;
-         let mut stages = Vec::new();
-         let mut notes: Vec<_> = constexpr_notes(translator.profile(), &constexprs).collect();
-@@ -2889,6 +2907,11 @@ impl RenderCompiled {
+@@ -2889,6 +2908,11 @@ impl RenderCompiled {
              (Some(bare), false) => (Some(&bare.pass), false),
              _ => (self.pass.as_ref(), self.draws.inputs),
          };
@@ -805,7 +843,7 @@ index 63b1cdd6a74d4c71449f439f00995abbffec951f..a727d4a1269bb931ab020ee4f61841ce
          info = match pass {
              Some(pass) => info.render_pass(pass.handle()).subpass(0),
              None => info.push_next(&mut rendering),
-@@ -2909,12 +2932,37 @@ impl RenderCompiled {
+@@ -2909,12 +2933,37 @@ impl RenderCompiled {
          if topology == vk::PrimitiveTopology::PATCH_LIST {
              info = info.tessellation_state(&tessellation);
          }
@@ -845,7 +883,7 @@ index 63b1cdd6a74d4c71449f439f00995abbffec951f..a727d4a1269bb931ab020ee4f61841ce
      }
  }
  
-@@ -2973,6 +3021,13 @@ fn stage_module(
+@@ -2973,6 +3022,13 @@ fn stage_module(
      // translator's are, for the features device creation enabled.
      let module = unsafe { core.device.create_shader_module(&info, None) }
          .map_err(Error::vulkan("vkCreateShaderModule"))?;
@@ -1518,7 +1556,7 @@ index 2d286c1820a8912805071ac43faca0bba86f0892..0f4461c06c98f6a53fc6465f9b092380
 +    assert!(pipe.graphics.color_attachments[2].is_some());
 +}
 diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
-index d7e51033c8ddd41330ad71dea4641ce2750312bc..3cde6573d26cc2ebde7c16977373f4d66a2b3000 100644
+index d7e51033c8ddd41330ad71dea4641ce2750312bc..a71e8821467868ba6f417c00a4f350a700437702 100644
 --- a/crates/metal2vulkan/src/cache/mod.rs
 +++ b/crates/metal2vulkan/src/cache/mod.rs
 @@ -60,7 +60,7 @@ mod tests;
@@ -1526,7 +1564,7 @@ index d7e51033c8ddd41330ad71dea4641ce2750312bc..3cde6573d26cc2ebde7c16977373f4d6
  /// [`ARTIFACT_FORMAT_VERSION`]. The commit that bumps it says what changed; this comment keeps no
  /// history.
 -pub const SEMANTICS_VERSION: u32 = 2423;
-+pub const SEMANTICS_VERSION: u32 = 2427;
++pub const SEMANTICS_VERSION: u32 = 2428;
  
  /// The byte-layout version of encoded artifacts (`CompiledFunction::to_bytes` and the
  /// [`PipelineArtifact`] encodings). Every encoded artifact carries it, and a decode under another
@@ -1535,7 +1573,7 @@ index d7e51033c8ddd41330ad71dea4641ce2750312bc..3cde6573d26cc2ebde7c16977373f4d6
  /// behaviour and also bumps this version. The commit that bumps it says what changed; this comment
  /// keeps no history.
 -pub const RUNTIME_VERSION: u32 = 2595;
-+pub const RUNTIME_VERSION: u32 = 2600;
++pub const RUNTIME_VERSION: u32 = 2601;
  
  /// Writes a digest as lowercase hex.
  pub(crate) fn write_hex(f: &mut fmt::Formatter<'_>, name: &str, hash: &Hash256) -> fmt::Result {
@@ -1730,7 +1768,7 @@ index 6613f2ea0c326f154f0f0bd81895e1574b968384..112805dc05fb60d58c97f6d66f08ee0d
  }
  
 diff --git a/crates/metal2vulkan/src/pipeline/link.rs b/crates/metal2vulkan/src/pipeline/link.rs
-index 8bd9c538a1bd350e6680ba82e11ef7cb18582787..e5cd16f3536b5ecfc3f41f401226f812bb811e97 100644
+index 8bd9c538a1bd350e6680ba82e11ef7cb18582787..8891436a90b24122950f45ca3f65be3d69a68a1f 100644
 --- a/crates/metal2vulkan/src/pipeline/link.rs
 +++ b/crates/metal2vulkan/src/pipeline/link.rs
 @@ -838,12 +838,16 @@ fn layout(
@@ -1756,6 +1794,91 @@ index 8bd9c538a1bd350e6680ba82e11ef7cb18582787..e5cd16f3536b5ecfc3f41f401226f812
      let limits = &p.fields().limits;
      // One set, two with the heap, three with the second planes, four with the input attachments
      // (set 2 then held empty where no stage reads a second plane): `maxBoundDescriptorSets` is at
+@@ -1083,29 +1087,33 @@ fn identity_set(
+     })
+ }
+ 
+-/// Set 2, the second-plane array ([`SECOND_PLANE_SET`]), where a stage declares a second-plane
+-/// class: binding 0 one element per index a texture's resource ID may hold, element `i` the
+-/// second plane of the texture at index `i`, and every second-plane class a stage declares a
+-/// variable of it, every stage seeing it, partially bound, updated after binding and while unused
+-/// elements are pending, as set 1's arrays are. None where no stage declares one. A device whose
+-/// limits do not hold the array beside set 1's
+-/// ([`DeviceProfile::second_planes`](crate::device::DeviceProfile::second_planes)) is refused it,
+-/// naming the first limit it misses; the format mapping makes it no texture such a stage reads.
++/// Set 2: sampled second planes at binding 0, optional formatless
++/// storage alpha planes at binding 1. Both use the original texture index.
+ fn second_plane_set(
+     heap: &BTreeMap<HandleClass, HeapDecl>,
+     table: &mut LinkTable,
+     p: &DeviceProfile,
+ ) -> Result<Option<DescriptorSetLayout>, Error> {
++    use crate::pipeline::sym::{ImageAccess, ImageDim, SampledType, StorageFormatClass};
+     let mut declared = false;
++    let mut storage = false;
+     for (class, h) in heap {
+-        if !matches!(class, HandleClass::SecondPlane(_)) {
+-            continue;
+-        }
+-        if h.ty != vk::DescriptorType::SAMPLED_IMAGE {
+-            return Err(Unsupported::identity(IdentityCause::HeapResource).into());
+-        }
++        let HandleClass::SecondPlane(image) = class else { continue };
++        let binding = match (h.ty, image.access, image.format) {
++            (vk::DescriptorType::SAMPLED_IMAGE, ImageAccess::Sampled, StorageFormatClass::NotStorage) => 0,
++            (vk::DescriptorType::STORAGE_IMAGE, ImageAccess::Storage, StorageFormatClass::Unknown)
++                if image.dim == ImageDim::D2 && !image.arrayed && !image.multisampled
++                    && !image.depth_compare && image.sampled_type == SampledType::Float => {
++                if !p.second_plane_storage() {
++                    return Err(Unsupported::identity(IdentityCause::HeapResource).into());
++                }
++                storage = true;
++                1
++            }
++            _ => return Err(Unsupported::identity(IdentityCause::HeapResource).into()),
++        };
+         for slot in &h.slots {
+-            table.bindings.insert(*slot, (SECOND_PLANE_SET, 0));
++            table.bindings.insert(*slot, (SECOND_PLANE_SET, binding));
+         }
+         declared = true;
+     }
+@@ -1115,19 +1123,24 @@ fn second_plane_set(
+     if let Some(missed) = p.second_plane_limit() {
+         return Err(Unsupported::needs(Feature::DescriptorCount, missed).into());
+     }
++    let array = |binding, ty| DescriptorBinding {
++        binding,
++        ty,
++        count: IDENTITY_TEXTURES,
++        stages: vk::ShaderStageFlags::ALL,
++        source: BindingSource::IdentityArray,
++        flags: vk::DescriptorBindingFlags::PARTIALLY_BOUND
++            | vk::DescriptorBindingFlags::UPDATE_AFTER_BIND
++            | vk::DescriptorBindingFlags::UPDATE_UNUSED_WHILE_PENDING,
++        variables: 0,
++    };
++    let mut bindings = vec![array(0, vk::DescriptorType::SAMPLED_IMAGE)];
++    if storage {
++        bindings.push(array(1, vk::DescriptorType::STORAGE_IMAGE));
++    }
+     Ok(Some(DescriptorSetLayout {
+         set: SECOND_PLANE_SET,
+-        bindings: vec![DescriptorBinding {
+-            binding: 0,
+-            ty: vk::DescriptorType::SAMPLED_IMAGE,
+-            count: IDENTITY_TEXTURES,
+-            stages: vk::ShaderStageFlags::ALL,
+-            source: BindingSource::IdentityArray,
+-            flags: vk::DescriptorBindingFlags::PARTIALLY_BOUND
+-                | vk::DescriptorBindingFlags::UPDATE_AFTER_BIND
+-                | vk::DescriptorBindingFlags::UPDATE_UNUSED_WHILE_PENDING,
+-            variables: 0,
+-        }],
++        bindings,
+         flags: vk::DescriptorSetLayoutCreateFlags::UPDATE_AFTER_BIND_POOL,
+     }))
+ }
 diff --git a/crates/metal2vulkan/src/pipeline/link/graphics.rs b/crates/metal2vulkan/src/pipeline/link/graphics.rs
 index ee6298998521e63469bd69ebe125d6f79957b6fc..39a39f7904cadf069e9e2fe97bef87cb3e970abb 100644
 --- a/crates/metal2vulkan/src/pipeline/link/graphics.rs
@@ -2396,10 +2519,26 @@ index 59e3f0b259958cbc637cfb64d3b5c37996331fc5..7147441b2b017d30f46503c2bb13453b
 +    assert_eq!(plane_read_usage(sampled, false, true, false, |_| true).as_raw(), sampled.as_raw());
 +}
 diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
-index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..69d9d294c0b6e3c45bd194f8199dc9904d205bcf 100644
+index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..f75df720bcf4eac2fd736ff33f104bead22d3766 100644
 --- a/crates/metal2vulkan-runtime/src/texture.rs
 +++ b/crates/metal2vulkan-runtime/src/texture.rs
-@@ -2798,6 +2798,8 @@ struct Plan {
+@@ -2066,6 +2066,7 @@ impl Device {
+                         index,
+                         (sampled, storage, None),
+                         None,
++                        None,
+                     )
+                 }?;
+                 Some((index, owner))
+@@ -2540,6 +2541,7 @@ impl Device {
+                         index,
+                         (element, storage, plane),
+                         looped,
++                        None,
+                     )
+                 }?;
+                 Some((index, owner))
+@@ -2798,6 +2800,8 @@ struct Plan {
      /// query makes the plane with the sampled and feedback usages at the texture's extent
      /// ([`planned`]).
      plane_loop: bool,
@@ -2408,7 +2547,7 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..69d9d294c0b6e3c45bd194f8199dc990
  }
  
  impl Plan {
-@@ -2923,6 +2925,9 @@ impl Plan {
+@@ -2923,6 +2927,9 @@ impl Plan {
          if looped {
              usage |= vk::ImageUsageFlags::ATTACHMENT_FEEDBACK_LOOP_EXT;
          }
@@ -2418,7 +2557,7 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..69d9d294c0b6e3c45bd194f8199dc990
          Plan {
              format,
              usage,
-@@ -3246,7 +3251,10 @@ fn check_over(
+@@ -3246,7 +3253,10 @@ fn check_over(
      // attachment (`Plan::linear_inputs`); else a pass that attaches it takes the no inputs form.
      let renders = plan.aspects == vk::ImageAspectFlags::COLOR
          && plan.usage.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT);
@@ -2430,7 +2569,7 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..69d9d294c0b6e3c45bd194f8199dc990
          plan.linear_inputs = true;
          plan.linear_inputs = fits(linear_extent(core, shape, plan, laid.handle()));
      }
-@@ -3843,15 +3851,24 @@ fn planned(
+@@ -3843,15 +3853,24 @@ fn planned(
      // renders it in, in place of the attachment layout. Else a pass that attaches it takes the no
      // inputs form.
      let input = vk::ImageUsageFlags::INPUT_ATTACHMENT;
@@ -2458,7 +2597,7 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..69d9d294c0b6e3c45bd194f8199dc990
              plan.home = vk::ImageLayout::GENERAL;
          }
      }
-@@ -3882,6 +3899,22 @@ fn planned(
+@@ -3882,12 +3901,94 @@ fn planned(
              plan.plane_loop = fits(&core.image_format_properties(&info));
          }
      }
@@ -2481,7 +2620,79 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..69d9d294c0b6e3c45bd194f8199dc990
      if !plan.read && !attachment_reads {
          plan.sampled = None;
      }
-@@ -4171,6 +4204,7 @@ fn form(core: &Core, d: &TextureDescriptor, usage: TextureUsage) -> Result<Plan,
+     Ok(plan)
+ }
+ 
++/// Candidate optimal-image plans for split XR10 shader writes. Both
++/// physical images must independently support formatless storage and
++/// their full usage combination. Until the AIR writer and synchronization
++/// contract are connected, only the integration regression calls this
++/// helper; the normal plan/StorageElement refusal is unchanged.
++#[allow(dead_code)]
++fn split_storage_plans(
++    core: &Core,
++    d: &TextureDescriptor,
++    shape: &Shape,
++    usage: TextureUsage,
++    mut color: Plan,
++) -> Option<(Plan, Plan)> {
++    if !core.arrays.plane_storage()
++        || d.pixel_format != PixelFormat::RGB10A82PXR10
++        || !usage.contains(TextureUsage::SHADER_WRITE)
++        || d.texture_type != TextureType::Type2D
++        || d.sample_count != 1
++        || d.mipmap_level_count != 1
++        || d.array_length != 1
++        || d.swizzle != TextureSwizzleChannels::DEFAULT
++        || color.extended || color.attachment_word.is_some()
++    {
++        return None;
++    }
++    let profile = core.translator.profile();
++    // A write-only texture still requires the separate alpha image.
++    // Keep sampled/feedback usage exactly where the original plan took it.
++    let (format, components) = formats::second_plane(d.pixel_format)?;
++    let mut alpha = color.second_plane(format.into(), components.into());
++    for plan in [&mut color, &mut alpha] {
++        let format = metal2vulkan::vk::Format::from_raw(plan.format.as_raw());
++        if !profile.supports_format(format, FormatUsage::StorageImage)
++            || !profile.supports_format(format, FormatUsage::StorageImageWriteWithoutFormat)
++        {
++            return None;
++        }
++        plan.storage = true;
++        // No read_write or storage-load lowering yet.
++        plan.storage_reads = false;
++        plan.home = vk::ImageLayout::GENERAL;
++        plan.usage |= vk::ImageUsageFlags::STORAGE;
++        plan.supported |= vk::ImageUsageFlags::STORAGE;
++        let mut list = plan.format_list();
++        let mut info = vk::PhysicalDeviceImageFormatInfo2::default()
++            .format(plan.image_format())
++            .ty(shape.image_type)
++            .tiling(vk::ImageTiling::OPTIMAL)
++            .usage(plan.image_usage())
++            .flags(plan.flags(shape));
++        if !plan.view_formats.is_empty() {
++            info = info.push_next(&mut list);
++        }
++        let properties = core.image_format_properties(&info)?;
++        if !properties.sample_counts.contains(plan.samples)
++            || properties.max_mip_levels < d.mipmap_level_count
++            || size_within(shape.extent, shape.layers, &properties).is_err()
++        {
++            return None;
++        }
++    }
++    // Existing feedback sampling must be reworked for GENERAL-home alpha
++    // planes before production use; the pair is not yet a Texture object.
++    Some((color, alpha))
++}
++
+ /// Whether a format held so gives Metal's values through its view, with no conversion in the
+ /// shader but the one every identity function makes where a texture's word names it: an
+ /// extended-range format held as the UNORM codes of its bits (`ExtendedRangeUnorm`), whose
+@@ -4171,6 +4272,7 @@ fn form(core: &Core, d: &TextureDescriptor, usage: TextureUsage) -> Result<Plan,
          linear_loop: false,
          linear_inputs: false,
          plane_loop: false,
@@ -2489,7 +2700,25 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..69d9d294c0b6e3c45bd194f8199dc990
      })
  }
  
-@@ -4468,7 +4502,13 @@ fn without_loop_where_unfit<T>(
+@@ -4417,7 +4519,7 @@ fn second_plane(
+     size_within(shape.extent, shape.layers, &properties)?;
+     // SAFETY: the device is live, and its image format query makes the plan's image over the
+     // shape.
+-    let (image, backing, bytes, sampled, _) =
++    let (image, backing, bytes, sampled, storage) =
+         unsafe { make(core, d, shape, plan, bind) }.map_err(|unmade| unmade.error(d))?;
+     core.counters.rise(Gauge::Textures);
+     let plane = Arc::new(Image {
+@@ -4426,7 +4528,7 @@ fn second_plane(
+         backing,
+         bytes,
+         sampled,
+-        storage: None,
++        storage,
+         home: plan.home,
+         attachment_reads: false,
+         shadowing: None,
+@@ -4468,7 +4570,13 @@ fn without_loop_where_unfit<T>(
      plan: &mut Plan,
      mut attempt: impl FnMut(&Plan) -> Result<T, Unmade>,
  ) -> Result<T, Unmade> {
@@ -2504,7 +2733,15 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..69d9d294c0b6e3c45bd194f8199dc990
      if matches!(made, Err(Unmade::Unfit(_))) && (plan.linear_loop || plan.linear_inputs) {
          plan.linear_loop = false;
          plan.linear_inputs = false;
-@@ -9162,7 +9202,7 @@ impl Device {
+@@ -6185,6 +6293,7 @@ impl Texture {
+                         index,
+                         (element, storage, plane_element),
+                         looped,
++                        None,
+                     )
+                 }?;
+                 Some((index, owner))
+@@ -9162,7 +9271,7 @@ impl Device {
              format: plan.format,
              usage: plan.linear_usage(),
              looped: plan.reads_attachments() && self.core().feedback_loop,
@@ -2513,6 +2750,80 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..69d9d294c0b6e3c45bd194f8199dc990
                  && plan.aspects == vk::ImageAspectFlags::COLOR
                  && plan.usage.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT),
              view_formats: plan.view_formats.clone(),
+@@ -9306,6 +9415,7 @@ impl Device {
+                         index,
+                         (element, storage, None),
+                         looped,
++                        None,
+                     )
+                 }?;
+                 Some((index, owner))
+@@ -9375,3 +9485,65 @@ impl Texture {
+         }
+     }
+ }
++
++#[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
++mod split_storage_tests {
++    use super::*;
++    use crate::tests::command::on_device::each_device;
++
++    #[test]
++    fn split_storage_images_and_descriptor_ownership() {
++        each_device("split storage images", |name, _, device| {
++            let core = device.core();
++            if !core.arrays.plane_storage() {
++                println!("{name}: SKIPPED: no alpha storage bank");
++                return;
++            }
++            let _grant = device.grant_indices(crate::IndexClass::Texture, 1, 1).expect("index");
++            let mut cases = 0;
++            for usage in [
++                TextureUsage::SHADER_WRITE,
++                TextureUsage::SHADER_WRITE | TextureUsage::SHADER_READ,
++                TextureUsage::SHADER_WRITE | TextureUsage::SHADER_READ | TextureUsage::RENDER_TARGET,
++            ] {
++                let mut d = TextureDescriptor::new(TextureType::Type2D, PixelFormat::RGB10A82PXR10, 32, 16);
++                d.usage = usage;
++                let (shape, plan, taken) = device.prepare(&d).expect("original plan");
++                assert!(!plan.storage, "production storage still refused");
++                let Some((color, alpha)) = split_storage_plans(core, &d, &shape, taken, plan) else {
++                    println!("{name}: SKIPPED: split pair unsupported for {usage:?}");
++                    continue;
++                };
++                assert!(color.format == vk::Format::A2R10G10B10_UNORM_PACK32);
++                assert!(alpha.format == vk::Format::R8_UNORM);
++                assert!(color.home == vk::ImageLayout::GENERAL);
++                assert!(alpha.home == vk::ImageLayout::GENERAL);
++                // Reuse the image/identity-view allocation and RAII release
++                // path. These images never escape as Metal textures or
++                // execute a command; this test is about resources and ownership.
++                let rgb = second_plane(core, &d, &shape, &color, Bind::Pooled, false).expect("color image");
++                let a = second_plane(core, &d, &shape, &alpha, Bind::Pooled, false).expect("alpha image");
++                assert!(rgb.storage.is_some() && a.storage.is_some());
++                let sampled = |image: &Image| image.sampled.map(|v| (v,image.home));
++                // SAFETY: images/views are live; no recorded or pending work
++                // uses the index. The test only publishes and retires descriptors.
++                let first = unsafe { core.arrays.place_texture(
++                    &core.device,&core.counters,1,(sampled(&rgb),rgb.storage,sampled(&a)),None,a.storage)
++                }.expect("paired placement");
++                assert!(core.arrays.owns_texture((1,first)));
++                let replacement = unsafe { core.arrays.place_texture(
++                    &core.device,&core.counters,1,(sampled(&rgb),None,sampled(&a)),None,None)
++                }.expect("sampled-only replacement");
++                assert!(!core.arrays.owns_texture((1,first)));
++                assert!(core.arrays.owns_texture((1,replacement)));
++                unsafe { core.arrays.vacate_texture(&core.device,&core.counters,(1,first),false) };
++                assert!(core.arrays.owns_texture((1,replacement)));
++                unsafe { core.arrays.vacate_texture(&core.device,&core.counters,(1,replacement),false) };
++                assert!(!core.arrays.owns_texture((1,replacement)));
++                assert_eq!(core.counters.gauges().descriptor_slots,0);
++                cases += 1;
++            }
++            println!("{name}: split storage images: {cases} supported usage combinations");
++        });
++    }
++}
 diff --git a/crates/metal2vulkan-runtime/src/tests/indirect.rs b/crates/metal2vulkan-runtime/src/tests/indirect.rs
 index fddcf55fb7dc1c8a5a306fd01426a371e754e1d5..2b176e5f313c696ff48384c45785a20c48d01db7 100644
 --- a/crates/metal2vulkan-runtime/src/tests/indirect.rs
@@ -2859,7 +3170,7 @@ index b0442871f8940bf56406a778f6d67c915886fa72..ecb4aa5f818ada60dd6dfc268407e910
      })
  }
 diff --git a/crates/metal2vulkan-runtime/src/arrays.rs b/crates/metal2vulkan-runtime/src/arrays.rs
-index b23a0e640c875ff7914dfe6d0874d691b7986fc5..77899f09132f2d6a4de5ab73a392d80b88bf2a42 100644
+index b23a0e640c875ff7914dfe6d0874d691b7986fc5..ccdb4b5fa188320ed3357075b932214fc6a3c03a 100644
 --- a/crates/metal2vulkan-runtime/src/arrays.rs
 +++ b/crates/metal2vulkan-runtime/src/arrays.rs
 @@ -347,6 +347,8 @@ pub(crate) struct Arrays {
@@ -2906,7 +3217,46 @@ index b23a0e640c875ff7914dfe6d0874d691b7986fc5..77899f09132f2d6a4de5ab73a392d80b
          counters.rise(Gauge::SecondPlaneSets);
          *planes = Some((pool, set));
          Ok(Some(set))
-@@ -699,7 +706,14 @@ impl Arrays {
+@@ -501,13 +508,16 @@ impl Arrays {
+         index: u32,
+         (sampled, storage, plane): (Option<Sampled>, Option<vk::ImageView>, Option<Sampled>),
+         looped: Option<vk::ImageView>,
++        plane_storage: Option<vk::ImageView>,
+     ) -> Result<Owner, Error> {
++        // The caller must only supply an identity storage view where the
++        // actual device layout has its binding, with the paired RGB view.
++        assert!(plane_storage.is_none() || (self.plane_storage && storage.is_some()));
+         // Set 2 before the index, so that a failure to make it places nothing.
+-        let planes = match plane {
++        let planes = if plane.is_some() || plane_storage.is_some() {
+             // SAFETY: the caller's contract.
+-            Some(_) => unsafe { self.plane_set_made(device, counters) }?,
+-            None => None,
+-        };
++            unsafe { self.plane_set_made(device, counters) }?
++        } else { None };
+         let mut grants = counters.time(Part::TexturePlaceLock, 0, || lock(&self.grants));
+         let Placed { owner, displaced } = grants.place(IndexClass::Texture, index)?;
+         if !displaced {
+@@ -526,9 +536,14 @@ impl Arrays {
+         // SAFETY: the caller's contract; the texture owns the index, and the lock is held.
+         unsafe {
+             self.write_texture(device, index, sampled, storage, second);
+-            match (plane, planes) {
+-                (Some(plane), Some(set)) => write_plane(device, set, index, plane),
+-                (None, _) if displaced => self.null_plane(device, index),
++            match (plane, plane_storage, planes) {
++                (plane, alpha, Some(set)) => {
++                    write_plane(device, set, index, plane.unwrap_or(NULL_PLANE));
++                    if self.plane_storage {
++                        write_plane_storage(device, set, index, alpha);
++                    }
++                }
++                (_, _, None) if displaced => self.null_plane(device, index),
+                 _ => {}
+             }
+             if displaced {
+@@ -699,7 +714,12 @@ impl Arrays {
      unsafe fn null_plane(&self, device: &ash::Device, index: u32) {
          if let Some(set) = self.plane_set() {
              // SAFETY: the caller's contract; the set is the device's.
@@ -2914,15 +3264,13 @@ index b23a0e640c875ff7914dfe6d0874d691b7986fc5..77899f09132f2d6a4de5ab73a392d80b
 +            unsafe {
 +                write_plane(device, set, index, NULL_PLANE);
 +                if self.plane_storage {
-+                    let info = [vk::DescriptorImageInfo::default().image_layout(vk::ImageLayout::GENERAL)];
-+                    let update = write(set, 1, vk::DescriptorType::STORAGE_IMAGE, &info).dst_array_element(index);
-+                    device.update_descriptor_sets(&[update], &[]);
++                    write_plane_storage(device, set, index, None);
 +                }
 +            };
          }
      }
  
-@@ -1118,7 +1132,7 @@ impl Made {
+@@ -1118,7 +1138,7 @@ impl Made {
          &mut self,
          device: &ash::Device,
          counters: &Counters,
@@ -2931,7 +3279,7 @@ index b23a0e640c875ff7914dfe6d0874d691b7986fc5..77899f09132f2d6a4de5ab73a392d80b
      ) -> Result<Arrays, Error> {
          let bindings = buffer_bindings();
          let first = vk::DescriptorSetLayoutCreateInfo::default().bindings(if buffers {
-@@ -1145,17 +1159,27 @@ impl Made {
+@@ -1145,17 +1165,27 @@ impl Made {
          self.layout = Some(layout);
          // Set 2's layout where the device's limits hold the array and the device answers the
          // layout supported; none otherwise, and the runtime makes no texture with a second plane.
@@ -2965,7 +3313,7 @@ index b23a0e640c875ff7914dfe6d0874d691b7986fc5..77899f09132f2d6a4de5ab73a392d80b
          }
          // Set 3's layout and, where the device made no set 2 layout, an empty one for set 2.
          if inputs {
-@@ -1254,6 +1278,7 @@ impl Made {
+@@ -1254,6 +1284,7 @@ impl Made {
              pool,
              set,
              planes_layout: self.planes_layout,
@@ -2973,7 +3321,7 @@ index b23a0e640c875ff7914dfe6d0874d691b7986fc5..77899f09132f2d6a4de5ab73a392d80b
              inputs: self.inputs,
              planes: Mutex::new(None),
              plain,
-@@ -1362,21 +1387,30 @@ pub(crate) unsafe fn supported(
+@@ -1362,21 +1393,30 @@ pub(crate) unsafe fn supported(
  
  /// Runs `f` with set 2's layout, the second-plane array's: binding 0, [`TEXTURES`] sampled images
  /// at every stage, partially bound and updated after bind, also while work that uses the set is
@@ -3014,7 +3362,7 @@ index b23a0e640c875ff7914dfe6d0874d691b7986fc5..77899f09132f2d6a4de5ab73a392d80b
          .push_next(&mut binding_flags);
      f(&info)
  }
-@@ -1405,7 +1439,7 @@ pub(crate) fn with_inputs_layout<R>(f: impl FnOnce(&vk::DescriptorSetLayoutCreat
+@@ -1405,7 +1445,7 @@ pub(crate) fn with_inputs_layout<R>(f: impl FnOnce(&vk::DescriptorSetLayoutCreat
  }
  
  /// Set 2's pool and its one set, of `layout` ([`with_planes_layout`]), every element written a
@@ -3023,7 +3371,7 @@ index b23a0e640c875ff7914dfe6d0874d691b7986fc5..77899f09132f2d6a4de5ab73a392d80b
  ///
  /// Err: [`Error::Vulkan`] where the device makes no pool or set; nothing is left made.
  ///
-@@ -1415,15 +1449,16 @@ pub(crate) fn with_inputs_layout<R>(f: impl FnOnce(&vk::DescriptorSetLayoutCreat
+@@ -1415,15 +1455,16 @@ pub(crate) fn with_inputs_layout<R>(f: impl FnOnce(&vk::DescriptorSetLayoutCreat
  pub(crate) unsafe fn make_plane_set(
      device: &ash::Device,
      layout: vk::DescriptorSetLayout,
@@ -3045,7 +3393,7 @@ index b23a0e640c875ff7914dfe6d0874d691b7986fc5..77899f09132f2d6a4de5ab73a392d80b
      // SAFETY: the device is live.
      let pool = unsafe { device.create_descriptor_pool(&info, None) }
          .map_err(Error::vulkan("vkCreateDescriptorPool"))?;
-@@ -1449,7 +1484,13 @@ pub(crate) unsafe fn make_plane_set(
+@@ -1449,7 +1490,13 @@ pub(crate) unsafe fn make_plane_set(
              .image_layout(NULL_PLANE.1);
          TEXTURES as usize
      ];
@@ -3060,6 +3408,23 @@ index b23a0e640c875ff7914dfe6d0874d691b7986fc5..77899f09132f2d6a4de5ab73a392d80b
      // SAFETY: the set is new and no command buffer uses it; a null image view is a null
      // descriptor under `nullDescriptor`.
      unsafe { device.update_descriptor_sets(&writes, &[]) };
+@@ -1479,6 +1526,16 @@ unsafe fn write_plane(
+     unsafe { device.update_descriptor_sets(&[write], &[]) };
+ }
+ 
++/// Writes the optional storage bank under the same index ownership lock as
++/// the sampled element. Storage views have identity components and GENERAL.
++unsafe fn write_plane_storage(device: &ash::Device, set: vk::DescriptorSet, index: u32, view: Option<vk::ImageView>) {
++    let info = [vk::DescriptorImageInfo::default()
++        .image_view(view.unwrap_or(vk::ImageView::null())).image_layout(vk::ImageLayout::GENERAL)];
++    let update = write(set, 1, vk::DescriptorType::STORAGE_IMAGE, &info).dst_array_element(index);
++    // SAFETY: caller holds ownership and uses the optional binding's layout.
++    unsafe { device.update_descriptor_sets(&[update], &[]) };
++}
++
+ /// A null second-plane element: no view, in the layout every device takes for a sampled image.
+ const NULL_PLANE: Sampled = (
+     vk::ImageView::null(),
 diff --git a/crates/metal2vulkan-runtime/src/tests/arrays.rs b/crates/metal2vulkan-runtime/src/tests/arrays.rs
 index ecc34d18a14bea646f2938679f31ec18086e1222..504c2aebcd3444146a7f563712f1ed9581e715c7 100644
 --- a/crates/metal2vulkan-runtime/src/tests/arrays.rs
@@ -3177,3 +3542,67 @@ index aa6f843b660ada372007f60ca9554ae2167ee0bf..a7e05d96936552f23fadd46e4c3029a0
 +        assert!(!below.second_plane_storage(), "insufficient storage budget: {missing}");
 +    }
 +}
+diff --git a/crates/metal2vulkan/src/pipeline/link/tests.rs b/crates/metal2vulkan/src/pipeline/link/tests.rs
+index 562bc8db174232a390ee6d63c18c9bb57857f61f..7506dbc22d023e2218222599cc6f6700fcd3f2b7 100644
+--- a/crates/metal2vulkan/src/pipeline/link/tests.rs
++++ b/crates/metal2vulkan/src/pipeline/link/tests.rs
+@@ -1759,3 +1759,45 @@ fn a_binding_counts_the_variables_its_entry_point_uses() {
+     assert_eq!(used(module(0x0001_0300, &[17])), Some(2));
+     assert_eq!(used(module(0x0001_0500, &[17])), None);
+ }
++
++
++#[test]
++fn second_plane_storage_links_only_the_supported_alpha_class() {
++    use crate::pipeline::sym::SampledType;
++    use vk::DescriptorType as T;
++    let mut p = profile("lavapipe");
++    p.edit(|f| {
++        let l = &mut f.limits;
++        l.max_per_stage_descriptor_update_after_bind_storage_images = 1_000_000;
++        l.max_descriptor_set_update_after_bind_storage_images = 1_000_000;
++        l.max_per_stage_descriptor_update_after_bind_sampled_images = 1_000_000;
++        l.max_descriptor_set_update_after_bind_sampled_images = 1_000_000;
++        l.max_per_stage_update_after_bind_resources = 1_000_000;
++        l.max_update_after_bind_descriptors_in_all_pools = 1_000_000;
++    });
++    assert!(p.second_plane_storage());
++    let HandleClass::Image(image) = heap_class(ImageAccess::Storage) else { unreachable!() };
++    let vs = artifact(iface(Stage::Vertex, vec![], vec![]), None);
++    let fs = |image| {
++        let at = res(Stage::Fragment, ResourceKind::Heap(HandleClass::SecondPlane(image)), 0);
++        artifact(iface(Stage::Fragment, vec![StageDescriptor::new(at,T::STORAGE_IMAGE,0)],vec![]),None)
++    };
++    let storage = fs(image);
++    let l = link(&[&vs,&storage], &render(), &p).expect("storage link");
++    let set = &l.layout.sets[2];
++    assert_eq!(set.bindings.len(),2);
++    assert_eq!(set.bindings[0].ty,T::SAMPLED_IMAGE);
++    assert_eq!(set.bindings[1].ty,T::STORAGE_IMAGE);
++    assert_eq!(set.bindings[1].count,IDENTITY_TEXTURES);
++    assert_eq!(l.table.bindings[&res(Stage::Fragment,ResourceKind::Heap(HandleClass::SecondPlane(image)),0)],(2,1));
++    for wrong in [
++        crate::pipeline::sym::ImageHandleClass { arrayed:true, ..image },
++        crate::pipeline::sym::ImageHandleClass { multisampled:true, ..image },
++        crate::pipeline::sym::ImageHandleClass { sampled_type:SampledType::Uint, ..image },
++    ] {
++        assert!(link(&[&vs,&fs(wrong)], &render(), &p).is_err());
++    }
++    p.edit(|f| { f.limits.max_per_stage_descriptor_update_after_bind_storage_images = 196_608; });
++    assert!(p.second_planes() && !p.second_plane_storage());
++    assert!(link(&[&vs,&storage], &render(), &p).is_err());
++}
+diff --git a/crates/metal2vulkan/src/pipeline/sym.rs b/crates/metal2vulkan/src/pipeline/sym.rs
+index 47268a5bb07d76ff5cb27863a017af08e50b59a1..602572d557df20360be685c911adb8e54c08a6aa 100644
+--- a/crates/metal2vulkan/src/pipeline/sym.rs
++++ b/crates/metal2vulkan/src/pipeline/sym.rs
+@@ -133,7 +133,8 @@ pub struct ImageHandleClass {
+ #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+ pub enum HandleClass {
+     Image(ImageHandleClass),
+-    /// The second-plane array of an image class (set 2's binding 0,
++    /// The second-plane array of an image class (set 2's sampled binding 0
++    /// or optional storage binding 1,
+     /// `pipeline::SECOND_PLANE_SET`): the second planes of the textures whose format Metal holds
+     /// in two planes, each at its texture's index, where the device holds the array
+     /// (`DeviceProfile::second_planes`).
