@@ -20,6 +20,7 @@
 
 #include "gpu.h"
 #include "hostlink.h"
+#include "hid_touch.h"
 #include "iosurface.h"
 #include "ipc.h"
 #include "log.h"
@@ -1034,7 +1035,7 @@ struct HidService {
 };
 std::mutex g_hid_lock;
 std::vector<HidService> g_hid;   // the services with a client
-struct { bool down; float x, y; } g_fingers[5];
+std::array<hid_touch::Contact, 5> g_fingers{};
 
 // The service of a node (made on first use), or of a usage page. Lock held.
 HidService* hid_service(int node) {
@@ -1106,8 +1107,8 @@ void touches_note(uint64_t arrived, uint64_t stamped) {
 }
 
 // IOSharedDataQueue::enqueue. Lock held.
-void hid_enqueue(HidService& d, const void* data, uint32_t size) {
-  if (!d.queue) return;
+bool hid_enqueue(HidService& d, const void* data, uint32_t size) {
+  if (!d.queue) return false;
   uint32_t head = __atomic_load_n(&d.queue[1], __ATOMIC_ACQUIRE);
   uint32_t tail = __atomic_load_n(&d.queue[2], __ATOMIC_ACQUIRE);
   uint8_t* entries = reinterpret_cast<uint8_t*>(d.queue + 3);
@@ -1123,14 +1124,14 @@ void hid_enqueue(HidService& d, const void* data, uint32_t size) {
       memcpy(entries + 4, data, size);
       new_tail = entry;
     } else {
-      return;  // full: the event is lost
+      return false;  // full: the event is lost
     }
   } else if (head - tail > entry) {
     memcpy(entries + tail, &size, 4);
     memcpy(entries + tail + 4, data, size);
     new_tail = tail + entry;
   } else {
-    return;
+    return false;
   }
   __atomic_store_n(&d.queue[2], new_tail, __ATOMIC_RELEASE);
   if (tail == __atomic_load_n(&d.queue[1], __ATOMIC_ACQUIRE) && d.notify_port) {
@@ -1138,24 +1139,10 @@ void hid_enqueue(HidService& d, const void* data, uint32_t size) {
     uint32_t msg[6] = {20 /*MAKE_SEND*/, 24, d.notify_port, 0, 0, 0};
     ipc::kernel_send(d.notify_port, 20, reinterpret_cast<const uint8_t*>(msg), sizeof msg);
   }
+  return true;
 }
 
-struct HidEventHeader {
-  uint64_t timestamp, sender;
-  uint32_t options, attribute_length, event_count;
-} __attribute__((packed));
-
-struct HidDigitizerEventData {  // IOHIDDigitizerEventData, 160 bytes
-  uint32_t size, type, options;
-  uint8_t depth, reserved[3];
-  double x, y, z;  // 0..1 across the surface
-  uint32_t transducer_index, transducer_type, identity, event_mask, child_event_mask, button_mask;
-  double tip_pressure, barrel_pressure, twist;
-  uint32_t orientation_type, pad;
-  double quality, density, irregularity, major_radius, minor_radius, accuracy;
-  uint32_t generation, will_update_mask, did_update_mask, pad2;
-};
-static_assert(sizeof(HidDigitizerEventData) == 160);
+using HidEventHeader = hid_touch::EventHeader;
 
 struct HidKeyboardEventData {  // IOHIDKeyboardEventData, 32 bytes
   uint32_t size, type, options;
@@ -1170,71 +1157,32 @@ constexpr uint32_t kHidOptAbsolute = 1;
 // A touch becomes what a digitizer driver reports: a hand event (the collection) with one
 // finger event per contact.
 void touch_from_host(HidService& d, uint32_t finger, uint32_t phase, float x, float y, uint64_t time_ns) {
-  if (finger >= 5 || phase > 2) return;
-  auto& f = g_fingers[finger];
-  if ((phase == 0) == f.down) return;  // a second down, or a move or up with no contact
-  f.x = x < 0 ? 0 : x > 1 ? 1 : x;
-  f.y = y < 0 ? 0 : y > 1 ? 1 : y;
-  f.down = phase != 2;
-  enum : uint32_t { kRange = 1, kTouch = 2, kPosition = 4, kFromEdgeTip = 1u << 11 };  // kIOHIDDigitizerEvent*
-  constexpr uint32_t kOptRange = 1u << 16, kOptTouch = 1u << 17, kOptDisplayIntegrated = 1u << 19;
-  constexpr uint32_t kDigitizer = 11, kHand = 3, kFinger = 2;
-  uint32_t change = phase == 1 ? kPosition : (kRange | kTouch);
-  // A contact that begins at the rim of the sensor is a finger coming in over the edge
-  // of the glass; the sensor says so, and edge swipes (Home, Control Center, back) are
-  // only recognized for touches that began that way. 2 mm of the panel count as the rim.
-  constexpr float kRimX = 2.0f / 25.4f * kPanelPpi / kPanelWidth, kRimY = 2.0f / 25.4f * kPanelPpi / kPanelHeight;
-  if (phase == 0 && (f.x < kRimX || f.x > 1 - kRimX || f.y < kRimY || f.y > 1 - kRimY)) change |= kFromEdgeTip;
-  bool any = false;
-  for (auto& g : g_fingers) any |= g.down;
-
-  struct Element {
-    HidEventHeader h;
-    HidDigitizerEventData e;
-  } __attribute__((packed));
-  Element q[6] = {};
-  HidEventHeader head{};
   const uint64_t arrived = mach_time_now();
-  head.timestamp = mach_time_of(time_ns);
-  if (phase == 1 && log_on(Log::kFrames)) touches_note(arrived, head.timestamp);
-  head.sender = g_nodes[d.node].id;
-  head.options = kHidOptAbsolute | (any ? kOptRange | kOptTouch : 0);
-  HidDigitizerEventData hand{};
-  hand.size = sizeof hand;
-  hand.type = kDigitizer;
-  hand.options = head.options | kOptDisplayIntegrated;
-  hand.x = f.x;
-  hand.y = f.y;
-  hand.transducer_type = kHand;
-  hand.event_mask = change & ~kFromEdgeTip;
-  uint32_t n = 1;
-  for (uint32_t k = 0; k < 5; ++k) {
-    auto& g = g_fingers[k];
-    bool changed = k == finger;
-    if (!g.down && !changed) continue;
-    HidDigitizerEventData e{};
-    e.size = sizeof e;
-    e.type = kDigitizer;
-    e.options = kHidOptAbsolute | (g.down ? kOptRange | kOptTouch : 0);
-    e.depth = 1;
-    e.x = g.x;
-    e.y = g.y;
-    e.transducer_index = k + 1;
-    e.transducer_type = kFinger;
-    e.identity = k + 2;
-    e.event_mask = changed ? change : 0;
-    e.orientation_type = 2;  // quality: the values the firmware gives a finger event
-    e.quality = e.density = e.irregularity = 1.0;
-    e.major_radius = e.minor_radius = 5.0;
-    hand.child_event_mask |= e.event_mask;
-    q[n].h = head;
-    q[n].h.options = e.options;
-    q[n++].e = e;
+  constexpr float rim_x = 2.0f / 25.4f * kPanelPpi / kPanelWidth;
+  constexpr float rim_y = 2.0f / 25.4f * kPanelPpi / kPanelHeight;
+  if (finger < g_fingers.size() && phase == 0 && g_fingers[finger].down) {
+    // A previous UP may have exhausted its bounded queue retry. Recover
+    // the previous contact before accepting a new wire-level DOWN.
+    const auto prior = g_fingers[finger];
+    touch_from_host(d, finger, 2, prior.x, prior.y, 0);
+    if (g_fingers[finger].down) return;
   }
-  q[0].h = head;
-  q[0].e = hand;
-  for (uint32_t k = 0; k < n; ++k) q[k].h.event_count = n;
-  hid_enqueue(d, q, n * static_cast<uint32_t>(sizeof(Element)));
+  const uint64_t stamp = mach_time_of(time_ns);
+  auto next = g_fingers;
+  auto report = hid_touch::build(next, finger, phase, x, y, stamp, g_nodes[d.node].id, rim_x, rim_y);
+  if (!report.count) return;
+  if (phase == 1 && log_on(Log::kFrames)) touches_note(arrived, stamp);
+  // Transitions cannot silently disappear under queue pressure. Give the
+  // consumer a short opportunity to drain, without blocking ordinary moves.
+  const unsigned tries = phase == 1 ? 1 : 16;
+  for (unsigned attempt = 0; attempt < tries; ++attempt) {
+    if (hid_enqueue(d, report.elements.data(), report.count * sizeof(hid_touch::Element))) {
+      g_fingers = next;
+      return;
+    }
+    if (attempt + 1 < tries) usleep(2000);
+  }
+  if (phase != 1) logf("ikernel: HID contact transition dropped: finger %u phase %u", finger, phase);
 }
 
 // A button is a key of the consumer page (0x30 power: the side button, 0xE9 and 0xEA

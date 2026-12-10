@@ -409,3 +409,42 @@ client's uninterrupted contact and reconnect. Android kernel build
 passed. This addresses stale input state, not proof of correct iOS
 Home gesture recognition or the original recording's root cause.
 The actual guest gesture and native keyboard still need validation.
+
+### HID collection serialization and queue-pressure handling
+
+The installed 65a5faf build confirmed that ordinary touches open Settings
+but a direct panel swipe from y=0.999 still does not go Home, bypassing
+Android navigation entirely. Compare the publicly available IOHID event
+definitions and WebKit's synthetic touch generator:
+- https://github.com/alexandred/VoodooI2C-Rewrite/blob/master/Dependencies/Headers/IOKit/hid/IOHIDEventTypes.h
+- https://github.com/WebKit/WebKit/blob/main/Tools/WebKitTestRunner/ios/HIDEventGenerator.mm
+
+Extracted the original digitizer packet builder into kernel/hid_touch.h.
+The collection carries the collection option and the DOWN/UP transitions
+carry the identity-change bit, while preserving the original edge-tip
+flag on the initial child, sender, coordinates, and event wire layout.
+The public reference is evidence for the meanings of these fields, not
+proof that a generic HID service is sufficient for modern iOS Home
+recognition. No synthetic Home action is injected by the gesture path.
+
+hid_enqueue now reports publication success. Commit contact state only
+after successful publication; retry a DOWN/UP for up to 30 ms of sleep,
+without retrying ordinary moves. Log exhausted transitions and recover a
+previous undelivered UP before accepting another wire DOWN. The queue
+can still refuse an event; this is bounded mitigation, not guaranteed
+delivery. ARM64 packet-builder regression passed on the S23 Ultra,
+covering edge origin, identity, multiple contacts, release and invalid
+input. Kernel and APK compiled. Full queue-pressure fault injection
+and guest parser validation remain pending.
+
+Installed in-place, preserving previous APK for rollback. New APK SHA256:
+e32d5dbea37f78ede683d6fb37751a924f05cb549521c40472dce1df58e68036.
+Fresh home-ready appeared 10 seconds after start. Ordinary taps still
+open Settings. Direct swipes at y=0.999 and y=0.985 both leave Settings
+foreground; the latter scrolls content. No backboardd abort or dropped
+HID transition was found in the captured kernel log. Search tap did not
+produce a confirmed focused field or visible keyboard, so the keyboard
+issue remains open. Keep the candidate for testing; do not mark Home
+gesture fixed. Next distinguish system gesture routing/registry service
+capabilities from digitizer packet fields, using actual guest-side
+observations of the events. No private guest screenshots are committed.
