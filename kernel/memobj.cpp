@@ -566,6 +566,18 @@ int vm_copy(uint64_t src, uint64_t size, uint64_t dst) {
     return 0;
   }
 
+  // mach_vm_copy writes into the existing destination, not a new mapping.
+  // In particular, replacing MAP_SHARED (including anonymous shared mappings)
+  // breaks aliases and silently drops writes to mapped files. Only use the
+  // snapshot optimization for one private writable destination mapping.
+  MapInfo dest;
+  if (!map_info(dst, &dest) || dest.shared || dst + size > dest.hi ||
+      logical_prot(dst, dest.prot) != (PROT_READ | PROT_WRITE)) {
+    prepare_write(dst, size);
+    memmove(reinterpret_cast<void*>(dst), reinterpret_cast<void*>(src), size);
+    return 0;
+  }
+
   ensure_table();
 
   // Fast path 1: src is already backed by a clean immutable CoW snapshot in LocalMap.

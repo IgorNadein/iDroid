@@ -131,3 +131,20 @@ preserved the restored root. SpringBoard wrote home-ready and an Android
 screenshot contained the actual home screen. Significant color/texture
 corruption and the pre-existing IconServices crash remain; this is not a
 production-ready graphical backend. Readback also adds CPU/copy overhead.
+
+## IconServices: shared mapping corruption fixed
+
+The CPU-only control had correct UI geometry but placeholder icons. A targeted
+iconservicesagent syscall/VM trace showed the index file mapped MAP_SHARED,
+followed by a large vm_copy snapshot replacing that mapping with private CoW
+memory. This lost file writes and broke aliases. Restrict the snapshot fast
+paths to private writable destination mappings; shared and mixed destinations
+use a real copy into the existing mapping.
+
+The guest regression tests/guest/vmcopyshared.c ran on SM-S918B against both
+kernels: old returned 1 (file, aliases and subsequent writes all failed); new
+returned 0 (all passed, private snapshots still isolated). After installing
+the updated APK, moving only the regenerable IconsCache to a backup directory,
+and restarting CPU mode, real application icons appeared, with zero observed
+IconServices faults during the initial boot. GPU color corruption, wallpaper
+and widget rendering still need independent validation.
