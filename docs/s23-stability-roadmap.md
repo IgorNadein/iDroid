@@ -1125,3 +1125,64 @@ the compressed RGB transfer path (including upload, metadata and
 readback) rather than adopting single-plane or linear readback as
 a workaround. Actual guest memory and app-UID qualification are
 still blocked by unavailable ADB.
+
+### CP2/CP4: app UID qualification and real host-page fallback
+
+ADB was restored on the user's Samsung SM-S918B by reconnecting to
+the current wireless-debugging port. The candidate 26.3.2 private
+loader/ICD, 21-library closure and separate validation layer were
+staged in an isolated files/dev/s23-gpu-test/turnip2632-qual
+directory under dev.idroid.panel. No APK install, guest launch or
+guest-root modification. With the actual app UID (run-as), no
+LD_LIBRARY_PATH, no TU_DEBUG, and active Khronos validation:
+- all four split-storage surface modes passed; full nine-test
+  split_storage_gpu group passed, with 0/17/17/34 copy counts;
+- six alternating shader-free paired-upload tests per compression
+  mode: default compression 5/6 (496 wrong RGB pixels in one run),
+  diagnostic RGB-only disabled 6/6. No alpha mismatch or validation
+  error. The intermittent compression-related fault therefore also
+  exists under the application UID, not just Termux.
+
+Added reims-vgpu test
+xr10_surface_over_host_pages_merges_both_planes_on_vulkan. It calls
+the real new_buffer_over_host_memory import path, without forcing a
+refusal, for 256 KiB of writable aligned host pages. On this device
+both pointer and dma-buf routes are refused and reims-vgpu's existing
+copy fallback is selected. It creates a 32x16 format-550 texture via
+new_texture_over_surface_plane with b3a8 facts and independent
+132/36-byte pitches, checks that the texture holds the same copied
+pages, clears/stores both planes twice through the normal render
+encoder, then changes a host RGB word and blits the texture out.
+The complete host allocation is checked after each clear and read,
+including all row padding and guards. Four commits sync the copy,
+read-only blits merge no writes, and the actual deallocator runs.
+Under the app UID the byte comparisons passed, 5120 bytes merged
+back and 12 image copies counted. This is a real host-page import
+fallback, not a live IOSurface from guest iOS, not a test of direct
+Vulkan external memory, and not yet a paired compute write through
+the bridge. The public shader-write allocation gate remains closed.
+
+Validation on the bridge's first run exposed pre-existing invalid
+linear subresource layout queries during device-capability discovery
+for D16 and S8 (COLOR aspect). The first fix selected the physical
+aspect, but a full bridge retest found the remaining invalid
+D24_UNORM_S8_UINT query for a stencil view. Final fix in
+metal2vulkan linear_layout selects the single physical aspect and
+returns no linear layout for combined depth/stencil images
+(VUIDs 00997, 04462, 04463:
+https://docs.vulkan.org/refpages/latest/refpages/source/vkGetImageSubresourceLayout.html).
+The existing conservative 16-byte alignment answer is used when no
+layout is available; no new buffer-backed depth/stencil capability.
+The new validated alignment regression queries all seven depth and
+stencil Metal formats; all passed on 26.3.2, as did the four surface
+modes. Rebuilt final reims-vgpu ARM64 release test passed three
+repeats under Termux with no validation messages. Earlier app UID
+bridge byte comparisons passed but had the now-addressed startup
+validation errors. The final bridge binary was not rerun under app
+UID because wireless debugging went offline and no ADB listener was
+available on the last check. Both patches replay exactly.
+
+Remaining: actual guest IOSurface / paired compute bridge proof,
+compression fault in Turnip, app UID repeat of final bridge and
+production activation. No global compression override, APK update
+or installed-driver change.

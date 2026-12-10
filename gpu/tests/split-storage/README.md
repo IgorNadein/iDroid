@@ -245,3 +245,25 @@ skipped mode. Single-plane and linear-readback passes are not a
 driver qualification: both also failed on 26.3.2 in the final
 matrix. RGB-only disabled compression is diagnostic, not a
 production setting. See the roadmap for the final interleaved A/B.
+
+### Host page bridge qualification
+
+The reims-vgpu patch contains
+xr10_surface_over_host_pages_merges_both_planes_on_vulkan. Build its
+ARM64 release unit-test binary with the normal GPU environment:
+
+    cd work/src/reims-vgpu
+    cargo test --release --target aarch64-linux-android -j 2 \
+      -p reims-vgpu-vulkan --lib --no-run
+
+Run the named test with IDROID_VULKAN_LOADER pointing to a trusted
+absolute private loader and VK_DRIVER_FILES to its ICD manifest.
+Enable the separately staged validation layer and the existing
+uncalibrated GPU compatibility option. Require the actual writable
+copy fallback (a native pointer import skips this case), all byte
+comparisons, the deallocator, and no validation errors in the log.
+This test exercises render and readback through real reims-vgpu
+host-page import and completion machinery, not a guest compute
+dispatch. The runtime regression
+linear_alignment_queries_depth_and_stencil_aspects also checks
+the startup alignment queries.

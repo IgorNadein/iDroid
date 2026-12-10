@@ -1549,7 +1549,7 @@ index abf4d60f458caf63e727853331bf8da7fa6af9a9..a83f7298190bf72530b215ccd0dee39c
  pub use buffer::{KnownBlocks, RestoreFence, RtBuffer, import_known, pages_memory_kind};
  pub use command::RtCommandBuffer;
 diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs b/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
-index 449e4d6ed3f3620cac8ce76ace58951bd58c24b4..9b2b433e6aac1b53166dab07a20a325020c3df16 100644
+index 449e4d6ed3f3620cac8ce76ace58951bd58c24b4..8d0ce0848312ee6d443da3674a6827cb322e674e 100644
 --- a/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
 +++ b/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
 @@ -1744,7 +1744,7 @@ pub(super) fn import_pages(
@@ -1858,6 +1858,234 @@ index 449e4d6ed3f3620cac8ce76ace58951bd58c24b4..9b2b433e6aac1b53166dab07a20a3250
      #[test]
      fn imports_whose_dma_buf_and_pointer_rt_refuses_count_so_on_vulkan() {
          use crate::core::num::ToUsize as _;
+@@ -6594,6 +6594,227 @@ mod tests {
+         assert_eq!(counted(SKIPPED_AT_RESET_CODE), skipped + 2);
+     }
+ 
++    /// Exercise the ordinary two-plane IOSurface render path through a real
++    /// host-page import, including the fallback copy's completion merge.
++    /// No test-only pointer refusal or split-storage allocation is involved.
++    #[test]
++    fn xr10_surface_over_host_pages_merges_both_planes_on_vulkan() {
++        use super::super::copied::{BACK_BYTES_CODE, COMMITS_CODES};
++        use crate::core::platform::descriptor::RenderPassDescriptor as _;
++        use crate::core::platform::render::{RenderCmd, RenderEncoder as _};
++        use crate::core::platform::types::{ClearColor, CommandBufferStatus, MtlOrigin, MtlSize};
++        use crate::core::platform::values::{ColorAttachmentSet, SurfaceFacts};
++        use crate::rt_platform::PassFields;
++        use metal2vulkan::metal::format::ExtendedRange;
++
++        let platform = RtPlatform::new();
++        let device = platform.system_default_device().expect("a Vulkan device");
++        let on = OnFault::Return;
++        let queue = device.new_command_queue().expect("queue");
++        let page = device.facts().page_size;
++        let step = 65536_u64.next_multiple_of(page);
++        let len = 4 * step;
++        let layout =
++            Layout::from_size_align(len as usize, step as usize).expect("host pages layout");
++        // SAFETY: the allocation is nonempty and held until the import releases it.
++        let memory = unsafe { std::alloc::alloc_zeroed(layout) };
++        assert!(!memory.is_null());
++        let addr = memory.expose_provenance();
++        let at = HostPtr::from_ptr(memory);
++        let freed = Arc::new(AtomicBool::new(false));
++        let done = Arc::clone(&freed);
++        let free: NoCopyDeallocator = Box::new(move || {
++            // SAFETY: rt has released its last hold on the allocation.
++            unsafe { std::alloc::dealloc(std::ptr::with_exposed_provenance_mut(addr), layout) };
++            done.store(true, Ordering::Release);
++        });
++        // SAFETY: the deallocator owns the pages from the successful import.
++        let pages = unsafe { HostRange::new(at, len) };
++        let buffer = device
++            .new_buffer_over_host_memory(on, pages, 0, Some(free))
++            .expect("no raise")
++            .expect("host page import");
++        assert_eq!(buffer.contents(), at);
++        if buffer.copied().is_none() {
++            println!("SKIPPED: native host import, not the page-copy fallback");
++            drop(buffer);
++            assert!(waits_for(|| freed.load(Ordering::Acquire)));
++            return;
++        }
++        assert!(!super::super::copied::drops(buffer.rt().block()));
++        assert_ne!(
++            buffer.rt().contents().expect("copy mapping").as_ptr(),
++            memory
++        );
++        println!("XR10 host pages: real writable copy fallback, page={page}, length={len}");
++        let rgb_at = step;
++        let alpha_at = 2 * step;
++        // Both pitches deliberately differ from Adreno's linear pitches,
++        // so the test exercises the image copies *and* the host-page merge.
++        let rows = [132_u64, 36_u64];
++        let facts = SurfaceFacts {
++            pixel_format: u32::from_be_bytes(*b"b3a8"),
++            plane_count: 2,
++            width: 32,
++            height: 16,
++            chroma_offset: alpha_at,
++            chroma_bytes_per_row: rows[1],
++            ycbcr_matrix: None,
++        };
++        let desc = platform.texture_descriptor(&TextureDesc {
++            pixel_format: 550,
++            width: 32,
++            height: 16,
++            usage: 0x5,
++            ..TextureDesc::default()
++        });
++        let pair = buffer
++            .new_texture_over_surface_plane(
++                on,
++                &desc,
++                SurfacePlane {
++                    plane: 0,
++                    offset: rgb_at,
++                    bytes_per_row: rows[0],
++                    planar: true,
++                    facts: Some(facts),
++                },
++            )
++            .expect("no raise")
++            .expect("paired surface");
++        assert!(Arc::ptr_eq(
++            pair.copied().expect("texture holds copy"),
++            buffer.copied().unwrap()
++        ));
++        let out = device
++            .new_buffer_of_length(on, 32 * 16 * 4, 0)
++            .expect("no raise")
++            .expect("output");
++        let initial = vec![0x5a_u8; len as usize];
++        // SAFETY: host pages are live and no GPU submission is pending.
++        unsafe {
++            memory.copy_from_nonoverlapping(initial.as_ptr(), initial.len());
++        }
++        let mut expected = initial;
++        let counts = || (counted(COMMITS_CODES[0]), counted(BACK_BYTES_CODE));
++        let before = counts();
++        for (r, g, b, a) in [(0.0, 1.0, -0.5, 0.25), (1.0, -0.5, 0.0, 0.75)] {
++            let pass = RtObj::new(PassFields::default());
++            assert_eq!(
++                pass.set_color_attachment(
++                    on,
++                    0,
++                    &ColorAttachmentSet {
++                        texture: Some(Some(&pair)),
++                        load_action: Some(2),
++                        store_action: Some(1),
++                        clear_color: Some(ClearColor {
++                            red: r,
++                            green: g,
++                            blue: b,
++                            alpha: a
++                        }),
++                        ..ColorAttachmentSet::default()
++                    }
++                ),
++                Ok(())
++            );
++            let cb = queue
++                .command_buffer(on)
++                .expect("no raise")
++                .expect("command");
++            let enc = cb
++                .render_encoder(on, &pass)
++                .expect("no raise")
++                .expect("render");
++            assert_eq!(
++                enc.encode(on, RenderCmd::EndEncoding),
++                Ok(crate::core::platform::Encoded::RECORDED)
++            );
++            assert_eq!(cb.commit(on), Ok(()));
++            assert_eq!(cb.wait_until_completed(on), Ok(()));
++            assert_eq!(cb.status(), CommandBufferStatus::COMPLETED);
++            let code = |v, alpha| {
++                ExtendedRange::Planes { srgb: false }
++                    .write_code(v, alpha)
++                    .unwrap()
++            };
++            let word = ((code(r as f32, false) << 20)
++                | (code(g as f32, false) << 10)
++                | code(b as f32, false))
++            .to_le_bytes();
++            let alpha = code(a as f32, true) as u8;
++            for y in 0..16_usize {
++                for x in 0..32_usize {
++                    let i = rgb_at as usize + y * rows[0] as usize + x * 4;
++                    expected[i..i + 4].copy_from_slice(&word);
++                    expected[alpha_at as usize + y * rows[1] as usize + x] = alpha;
++                }
++            }
++            let actual = read(at, len as usize);
++            let mismatch = actual.iter().zip(&expected).position(|(a, b)| a != b);
++            assert!(
++                mismatch.is_none(),
++                "render completion mismatch at {:?}: {:?}",
++                mismatch,
++                mismatch.map(|i| (actual[i], expected[i]))
++            );
++
++            // A CPU edit of the first packed word is copied in before
++            // the next command's texture read. No GPU write to the
++            // surface is declared by this blit.
++            let edited = 0x12345678_u32.to_le_bytes();
++            unsafe {
++                memory
++                    .add(rgb_at as usize)
++                    .copy_from_nonoverlapping(edited.as_ptr(), 4);
++            }
++            expected[rgb_at as usize..rgb_at as usize + 4].copy_from_slice(&edited);
++            let back = counted(BACK_BYTES_CODE);
++            blit_and_wait(
++                &queue,
++                vec![BlitCmd::CopyTextureToBuffer {
++                    source_texture: &pair,
++                    source_slice: 0,
++                    source_level: 0,
++                    source_origin: MtlOrigin::default(),
++                    source_size: MtlSize::new(32, 16, 1),
++                    destination_buffer: &out,
++                    destination_offset: 0,
++                    destination_bytes_per_row: 128,
++                    destination_bytes_per_image: 2048,
++                }],
++            );
++            let packed: Vec<u8> = (0..16_usize)
++                .flat_map(|y| {
++                    let i = rgb_at as usize + y * rows[0] as usize;
++                    expected[i..i + 128].iter().copied()
++                })
++                .collect();
++            assert_eq!(
++                read(out.contents(), 2048),
++                packed,
++                "host edit reaches GPU read"
++            );
++            assert!(
++                read(at, len as usize) == expected,
++                "read-only command keeps host pages"
++            );
++            assert_eq!(counted(BACK_BYTES_CODE), back);
++        }
++        let after = counts();
++        assert_eq!(after.0 - before.0, 4, "four commits sync the copy");
++        assert!(after.1 > before.1, "render output merged to host pages");
++        println!(
++            "XR10 host pages: both planes, two render clears, two CPU edits, read-only blits, padding and guards passed"
++        );
++        drop((pair, out, buffer));
++        assert!(
++            waits_for(|| freed.load(Ordering::Acquire)),
++            "host pages released"
++        );
++    }
++
+     /// On the GPU the test holds: a texture over a buffer over a copy whose GPU writes are
+     /// dropped, of a pitch at rt's alignment for its format, lies in the copy's block in place,
+     /// with no copy of rt's between the buffer and an image of its own (rt's over-copies), as the
 diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
 index 07e0599adbf9df4691d9915e3c820556a5904f78..43791541588e4808cc7fb0942771ca7ff4fde4e6 100644
 --- a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
