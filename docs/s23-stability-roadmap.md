@@ -746,3 +746,66 @@ also passed all 32 cases. The Termux mixed-render gate is satisfied;
 app UID / guest gates still required before promoting the new driver.
 Wireless ADB remains offline. Production storage binding and
 synchronization still pending; no APK replaced.
+
+### CP2: native compute encoder integration gate
+
+The native compute path now has an independent split-write slot mask in
+its content key and passes that mask to LoweringInputs.split_storage_writes.
+Only statically bound, formatless write-only compute accesses qualify,
+with unbound storage excluded. Generic storage_gap still refuses paired
+storage, so render writes and declarations of unbound writes are not
+silently treated as ordinary single-plane writes. Precompiled ordinary
+kernels cannot take a split variant. Texture views are refused for the
+candidate. Public texture creation still passes false to the internal
+test-only candidate switch. The exercised allocation is a private 2D
+image with one mip/sample/layer, shader-read and shader-write usage,
+no render-target or pixel-format-view usage, and an owned alpha image.
+Both are homed in GENERAL, with the regular upload, descriptor ownership
+and retirement machinery. No separate shader cache version bump is
+needed: the translator's split-write specialization already has its
+own compile key, and the runtime content key now includes the mask.
+
+New test split_storage_native_compute_encoder uses real Metal runtime
+texture creation, pipeline states, compute encoders, serial dispatch
+hazards, sampled two-plane reads and a normal blit into Shared buffers.
+There are no raw Vulkan commands in this test. It checks ordinary
+RGBA32Float -> paired XR10 -> ordinary -> paired pipeline rebindings
+on one state (float4 and half4), ragged oversized dispatches, distinct
+subsequent writes and intervening reads of both planes. The ordinary
+texture's float values and final XR10 RGB words are exact; alpha is
+checked through the sampled byte-to-float mapping within 1e-6 and RGB
+sample decoding within 0.002. It also checks refusal of public unsplit
+XR10 writes, of a precompiled ordinary function on a candidate pair,
+and of a candidate view. Resources are dropped before commit; images
+and descriptor slots must retire to zero. The new authored overwrite
+AIR source is s23_split_storage_overwrite.ll.
+
+Android ARM64 test and non-test library builds passed. Initial native
+encoder version with a single write/read value passed 8/8 runs on each
+of Turnip 26.0.6 and 26.3.2. The strengthened version with different
+overwrite values and intermediate readback passed 6/6 on each, and
+the final tightened write-only access guard passed once on each.
+Per invocation: float and half cases, each 512 exact final RGB words,
+1024 alpha samples across the two reads, 1024 decoded RGB triplets, and
+512 ordinary RGBA32Float texels. 14 real dispatches; zero live image and
+descriptor gauges after each case. All validated on SM-S918B with
+Khronos validation active, synchronization validation requested and
+no UBWC override. Both ordered regressions passed on both drivers;
+full five-test split_storage_gpu suite passed on 26.3.2, plus all
+three descriptor ownership usage combinations. Logs retained locally
+in native-encoder-logs. The first test iterations exposed a missing
+test read-sampler assignment and the correct refusal of get_bytes on
+Private textures; tests now supply the read sampler and use a blit.
+
+This is a native-encoder integration proof, not public split-storage
+support. Write-only textures without sampled elements, dynamic/unbound
+resource-ID writes, storage read_write, mip access, view/heap allocation,
+render shader writes and render feedback, IOSurface-backed storage
+and cross-queue/encoder lifetimes need separate qualification. The
+older driver's independent intermittent transfer failure remains open;
+do not infer reliability from passing this different workload.
+No new driver installed, no APK updated, no guest system shader tested.
+ADB remains unavailable; app-UID qualification of 26.3.2 is pending.
+Next: extend negative and write-only binding tests and two-plane
+IOSurface storage/synchronization contracts, then enable supported
+creation only after the driver and real guest gates.

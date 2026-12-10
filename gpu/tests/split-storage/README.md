@@ -138,3 +138,25 @@ when a working layer is staged. M2V_TEST_SPLIT_MAP_BEFORE is a diagnostic
 mapping-time control, not a product setting. See
 docs/s23-xr10-driver-validation.md for results and the remaining
 ordered-surface regression blocking a driver upgrade.
+
+### Native compute-encoder regression
+
+The test `split_storage_native_compute_encoder` exercises the runtime's
+own compute and blit encoders, including bind-time specialization and
+serial read/write/read hazards. In addition to the float and half fixtures,
+assemble these from the same public engine fixture directory:
+
+    llvm-as-22 crates/metal2vulkan-validation/fixtures/public/engine/s23_split_storage_overwrite.ll -o s23_split_storage_overwrite.bc
+    llvm-as-22 crates/metal2vulkan-validation/fixtures/public/engine/fpv_swizzled_reads.ll -o fpv_swizzled_reads.bc
+
+Stage them alongside the two earlier .bc files and the Android test
+executable. Use the validated environment above, then:
+
+    ./runtime-test split_storage_native_compute_encoder --nocapture --test-threads=1
+
+Both float and half cases must report matching RGB words and alpha
+bytes, two distinct writes/reads, rebind, refusals and retirement.
+The candidate allocation remains internal to tests; this is not a
+public capability switch. No UBWC override is needed for this test on
+the tested drivers. The original independent transfer instability
+on 26.0.6 is not resolved by these results.

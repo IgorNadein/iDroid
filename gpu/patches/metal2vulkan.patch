@@ -715,10 +715,18 @@ index e9d61d2ac604e26ceab20e83f8e39c050ff4c751..cc2e03c2d1bd84b81f4189fa952cc326
  mod error;
  mod event;
 diff --git a/crates/metal2vulkan-runtime/src/pipeline.rs b/crates/metal2vulkan-runtime/src/pipeline.rs
-index 501fde870372321329312c40629048a296b9b5f9..80883581604325593bc57989f54953cc631ed765 100644
+index 501fde870372321329312c40629048a296b9b5f9..2bd97db730b7ecbb447a66be2c2318987f9ded95 100644
 --- a/crates/metal2vulkan-runtime/src/pipeline.rs
 +++ b/crates/metal2vulkan-runtime/src/pipeline.rs
-@@ -1781,10 +1781,23 @@ pub(crate) fn made_through_cache(
+@@ -1322,6 +1322,7 @@ impl Compiled {
+                 inputs.chroma_handles = chroma.handles;
+                 inputs.two_plane_slots = chroma_slots(Stage::Kernel, chroma.planes[0]);
+                 inputs.two_plane_handles = chroma.plane_handles;
++                inputs.split_storage_writes = chroma_slots(Stage::Kernel, chroma.split_writes);
+                 let plain = translating(&core, || {
+                     translator.kernel_inputs_read(function, &inputs, &budget, entries)
+                 })
+@@ -1781,10 +1782,23 @@ pub(crate) fn made_through_cache(
  ) -> Result<vk::Pipeline, Error> {
      let creation = cache::creation(core);
      let began = host_time();
@@ -743,7 +751,7 @@ index 501fde870372321329312c40629048a296b9b5f9..80883581604325593bc57989f54953cc
      let pipeline = made.map_err(|(_, result)| Error::Vulkan { call, result })?[0];
      core.counters.count(Metric::PipelinesCreated);
      core.counters.rise(Gauge::Pipelines);
-@@ -2254,8 +2267,9 @@ pub(crate) fn of_the_device(set: &DescriptorSetLayout) -> bool {
+@@ -2254,8 +2268,9 @@ pub(crate) fn of_the_device(set: &DescriptorSetLayout) -> bool {
          SECOND_PLANE_SET => set.bindings.iter().all(|binding| {
              let ty: vk::DescriptorType = binding.ty.into();
              binding.source == BindingSource::IdentityArray
@@ -755,7 +763,7 @@ index 501fde870372321329312c40629048a296b9b5f9..80883581604325593bc57989f54953cc
          }),
          INPUT_ATTACHMENT_SET => set.bindings.iter().all(|binding| {
              let ty: vk::DescriptorType = binding.ty.into();
-@@ -2276,6 +2290,12 @@ pub(crate) fn reads_input_attachments(sets: &[DescriptorSetLayout]) -> bool {
+@@ -2276,6 +2291,12 @@ pub(crate) fn reads_input_attachments(sets: &[DescriptorSetLayout]) -> bool {
      (sets.iter()).any(|set| set.set == INPUT_ATTACHMENT_SET && !set.bindings.is_empty())
  }
  
@@ -768,7 +776,7 @@ index 501fde870372321329312c40629048a296b9b5f9..80883581604325593bc57989f54953cc
  /// Whether a pipeline of `sets` reads set 2, the second-plane array, which only a function lowered
  /// for a texture of a format Metal holds in two planes declares (`LoweringInputs::two_plane_slots`,
  /// `LoweringInputs::two_plane_handles`): such a pipeline is made with the device's second layout
-@@ -2957,7 +2977,8 @@ impl Kernel {
+@@ -2957,7 +2978,8 @@ impl Kernel {
          let interface = interface(&pipeline, required_size, window)?;
          // Set 2 is in a pipeline's layout only on a device that holds its layout, whose profile
          // makes such a texture.
@@ -778,7 +786,7 @@ index 501fde870372321329312c40629048a296b9b5f9..80883581604325593bc57989f54953cc
              return Err(KernelInputKind::DescriptorSet);
          }
          let stage = pipeline.stage;
-@@ -3311,3 +3332,18 @@ impl crate::kept::Handle for ComputePipelineState {
+@@ -3311,3 +3333,18 @@ impl crate::kept::Handle for ComputePipelineState {
          Arc::as_ptr(&object.inner) as *const () as usize
      }
  }
@@ -2542,7 +2550,7 @@ index 59e3f0b259958cbc637cfb64d3b5c37996331fc5..7147441b2b017d30f46503c2bb13453b
 +    assert_eq!(plane_read_usage(sampled, false, true, false, |_| true).as_raw(), sampled.as_raw());
 +}
 diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
-index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..2a27625c371ec989e14cfb2a58b3ce291f4e95ca 100644
+index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..66486102cb56a993c60bf5a50ba39a8ea67deecd 100644
 --- a/crates/metal2vulkan-runtime/src/texture.rs
 +++ b/crates/metal2vulkan-runtime/src/texture.rs
 @@ -2066,6 +2066,7 @@ impl Device {
@@ -2553,15 +2561,74 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..2a27625c371ec989e14cfb2a58b3ce29
                      )
                  }?;
                  Some((index, owner))
-@@ -2540,6 +2541,7 @@ impl Device {
+@@ -2155,7 +2156,7 @@ impl Device {
+         source: Source<'_>,
+         fence: Option<&mut dyn RestoreFence>,
+     ) -> Result<Texture, Error> {
+-        self.texture_answered(descriptor, reach, source, fence, None)
++        self.texture_answered(descriptor, reach, source, fence, None, false)
+     }
+ 
+     /// [`Device::texture`]'s texture, answering as `answered` says where it is given: a texture
+@@ -2171,6 +2172,7 @@ impl Device {
+         source: Source<'_>,
+         fence: Option<&mut dyn RestoreFence>,
+         answered: Option<Answered>,
++        split_test: bool,
+     ) -> Result<Texture, Error> {
+         let d = *descriptor;
+         let (shape, mut plan, usage) = self.prepare(&d)?;
+@@ -2182,6 +2184,23 @@ impl Device {
+             Reach::Views => None,
+         };
+         let core = self.core();
++        // Keep creation test-only until unbound storage, views, render
++        // feedback, IOSurface and driver qualification are complete.
++        // No public creation path passes true.
++        let split_alpha = if split_test {
++            assert!(cfg!(test) && answered.is_none() && matches!(source, Source::Plain));
++            assert!(index.is_some() && d.storage_mode == StorageMode::Private);
++            assert!(!usage.intersects(TextureUsage::RENDER_TARGET | TextureUsage::PIXEL_FORMAT_VIEW));
++            let (rgb, alpha) = split_storage_plans(core, &d, &shape, usage, plan)
++                .ok_or(Error::Unsupported(Gap::TextureFormat {
++                    pixel_format: d.pixel_format,
++                    cause: TextureFormatCause::SecondPlane,
++                }))?;
++            plan = rgb;
++            Some(alpha)
++        } else {
++            None
++        };
+         // A texture of a format with a second plane that shaders read or a pass renders holds the
+         // plane in an image of its own ([`Image`]'s `plane`), made first, so that it frees itself
+         // where the texture's own image fails: none lies over a buffer's bytes, where the plane is
+@@ -2190,7 +2209,7 @@ impl Device {
+         // (`planed_end`, from the range's first byte).
+         let mut planed_end = None;
+         plane_read(&d, &plan)?;
+-        let plane = match plan.second_of(&d) {
++        let plane = match split_alpha.or_else(|| plan.second_of(&d)) {
+             Some(_) if answered.is_some() => None,
+             Some(_) if matches!(source, Source::Over(..)) => {
+                 return Err(Error::Unsupported(Gap::TextureOverBuffer {
+@@ -2522,6 +2541,8 @@ impl Device {
+                     .and_then(|plane| plane.sampled.map(|view| (view, plane.home)))
+             });
+         let two_plane = index.is_some() && plane.is_some();
++        let plane_storage = image.plane.as_ref().and_then(|p| p.storage);
++        debug_assert!(plane_storage.is_none() || split_test);
+         // The texture's elements of set 1, written as it takes its index; a refusal frees the
+         // image as `image` drops.
+         let index = match index {
+@@ -2540,6 +2561,7 @@ impl Device {
                          index,
                          (element, storage, plane),
                          looped,
-+                        None,
++                        plane_storage,
                      )
                  }?;
                  Some((index, owner))
-@@ -2798,6 +2800,8 @@ struct Plan {
+@@ -2798,6 +2820,8 @@ struct Plan {
      /// query makes the plane with the sampled and feedback usages at the texture's extent
      /// ([`planned`]).
      plane_loop: bool,
@@ -2570,7 +2637,7 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..2a27625c371ec989e14cfb2a58b3ce29
  }
  
  impl Plan {
-@@ -2923,6 +2927,9 @@ impl Plan {
+@@ -2923,6 +2947,9 @@ impl Plan {
          if looped {
              usage |= vk::ImageUsageFlags::ATTACHMENT_FEEDBACK_LOOP_EXT;
          }
@@ -2580,7 +2647,7 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..2a27625c371ec989e14cfb2a58b3ce29
          Plan {
              format,
              usage,
-@@ -3246,7 +3253,10 @@ fn check_over(
+@@ -3246,7 +3273,10 @@ fn check_over(
      // attachment (`Plan::linear_inputs`); else a pass that attaches it takes the no inputs form.
      let renders = plan.aspects == vk::ImageAspectFlags::COLOR
          && plan.usage.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT);
@@ -2592,7 +2659,7 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..2a27625c371ec989e14cfb2a58b3ce29
          plan.linear_inputs = true;
          plan.linear_inputs = fits(linear_extent(core, shape, plan, laid.handle()));
      }
-@@ -3843,15 +3853,24 @@ fn planned(
+@@ -3843,15 +3873,24 @@ fn planned(
      // renders it in, in place of the attachment layout. Else a pass that attaches it takes the no
      // inputs form.
      let input = vk::ImageUsageFlags::INPUT_ATTACHMENT;
@@ -2620,7 +2687,7 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..2a27625c371ec989e14cfb2a58b3ce29
              plan.home = vk::ImageLayout::GENERAL;
          }
      }
-@@ -3882,12 +3901,98 @@ fn planned(
+@@ -3882,12 +3921,97 @@ fn planned(
              plan.plane_loop = fits(&core.image_format_properties(&info));
          }
      }
@@ -2648,10 +2715,9 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..2a27625c371ec989e14cfb2a58b3ce29
  
 +/// Candidate optimal-image plans for split XR10 shader writes. Both
 +/// physical images must independently support formatless storage and
-+/// their full usage combination. Until the AIR writer and synchronization
-+/// contract are connected, only the integration regression calls this
-+/// helper; the normal plan/StorageElement refusal is unchanged.
-+#[allow(dead_code)]
++/// their full usage combination. Used by the integration regression and
++/// test-only creation; normal public creation is unchanged pending the
++/// remaining storage, feedback and external-memory contracts.
 +fn split_storage_plans(
 +    core: &Core,
 +    d: &TextureDescriptor,
@@ -2719,7 +2785,7 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..2a27625c371ec989e14cfb2a58b3ce29
  /// Whether a format held so gives Metal's values through its view, with no conversion in the
  /// shader but the one every identity function makes where a texture's word names it: an
  /// extended-range format held as the UNORM codes of its bits (`ExtendedRangeUnorm`), whose
-@@ -4171,6 +4276,7 @@ fn form(core: &Core, d: &TextureDescriptor, usage: TextureUsage) -> Result<Plan,
+@@ -4171,6 +4295,7 @@ fn form(core: &Core, d: &TextureDescriptor, usage: TextureUsage) -> Result<Plan,
          linear_loop: false,
          linear_inputs: false,
          plane_loop: false,
@@ -2727,7 +2793,7 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..2a27625c371ec989e14cfb2a58b3ce29
      })
  }
  
-@@ -4417,7 +4523,7 @@ fn second_plane(
+@@ -4417,7 +4542,7 @@ fn second_plane(
      size_within(shape.extent, shape.layers, &properties)?;
      // SAFETY: the device is live, and its image format query makes the plan's image over the
      // shape.
@@ -2736,7 +2802,7 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..2a27625c371ec989e14cfb2a58b3ce29
          unsafe { make(core, d, shape, plan, bind) }.map_err(|unmade| unmade.error(d))?;
      core.counters.rise(Gauge::Textures);
      let plane = Arc::new(Image {
-@@ -4426,7 +4532,7 @@ fn second_plane(
+@@ -4426,7 +4551,7 @@ fn second_plane(
          backing,
          bytes,
          sampled,
@@ -2745,7 +2811,7 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..2a27625c371ec989e14cfb2a58b3ce29
          home: plan.home,
          attachment_reads: false,
          shadowing: None,
-@@ -4468,7 +4574,13 @@ fn without_loop_where_unfit<T>(
+@@ -4468,7 +4593,13 @@ fn without_loop_where_unfit<T>(
      plan: &mut Plan,
      mut attempt: impl FnMut(&Plan) -> Result<T, Unmade>,
  ) -> Result<T, Unmade> {
@@ -2760,7 +2826,7 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..2a27625c371ec989e14cfb2a58b3ce29
      if matches!(made, Err(Unmade::Unfit(_))) && (plan.linear_loop || plan.linear_inputs) {
          plan.linear_loop = false;
          plan.linear_inputs = false;
-@@ -4692,6 +4804,9 @@ enum Unplaced {
+@@ -4692,6 +4823,9 @@ enum Unplaced {
  enum Bind {
      /// A place in a texture block, or memory of its own.
      Pooled,
@@ -2770,7 +2836,7 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..2a27625c371ec989e14cfb2a58b3ce29
      /// A linear image, made preinitialized (made undefined for the import `handle`, where the
      /// memory is an import's), at `at` in a block at `base` in the allocation `memory`, of type
      /// `memory_type` and of `block_len` bytes, where the device lays its rows `bytes_per_row`
-@@ -4863,6 +4978,8 @@ impl Made {
+@@ -4863,6 +4997,8 @@ impl Made {
          let info = match bind {
              Bind::InPlace { handle, .. } => linear_info(info, plan, handle, &mut external),
              Bind::Pooled | Bind::Heap { .. } => info,
@@ -2779,7 +2845,17 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..2a27625c371ec989e14cfb2a58b3ce29
          };
          let started = crate::host_time();
          // SAFETY: the caller's contract: the device makes such an image.
-@@ -6185,6 +6302,7 @@ impl Texture {
+@@ -5910,6 +6046,9 @@ impl Texture {
+         let inner = &self.inner;
+         let p = &inner.descriptor;
+         let gap = |kind| Err(Error::Unsupported(Gap::TextureView { kind }));
++        if self.split_storage() {
++            return gap(TextureViewKind::SecondPlane);
++        }
+         // Metal answers nil for every view of a memoryless texture.
+         if p.storage_mode == StorageMode::Memoryless {
+             return Err(Error::Refused(Refusal::MemorylessView));
+@@ -6185,6 +6324,7 @@ impl Texture {
                          index,
                          (element, storage, plane_element),
                          looped,
@@ -2787,7 +2863,54 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..2a27625c371ec989e14cfb2a58b3ce29
                      )
                  }?;
                  Some((index, owner))
-@@ -9162,7 +9280,7 @@ impl Device {
+@@ -7621,7 +7761,9 @@ pub(crate) trait TextureObject {
+         let d = &self.object().descriptor;
+         let written =
+             usage_taken(d).contains(TextureUsage::SHADER_WRITE) && !multisampled(d.texture_type);
+-        let stored = self.object().stores() && !self.encodes();
++        // A paired storage view is not a normal Metal storage element.
++        // Only a statically specialized compute write can use it.
++        let stored = self.object().stores() && !self.encodes() && !self.split_storage();
+         (written && !stored).then_some(d.pixel_format)
+     }
+ 
+@@ -7652,6 +7794,17 @@ pub(crate) trait TextureObject {
+         self.object().two_plane
+     }
+ 
++    /// Whether this texture owns both physical storage views of a split
++    /// XR10 image. Generic storage paths must still refuse it.
++    fn split_storage(&self) -> bool {
++        let inner = self.object();
++        !self.texels()
++            && inner.view.is_none()
++            && inner.descriptor.pixel_format == PixelFormat::RGB10A82PXR10
++            && inner.imaged().storage.is_some()
++            && inner.imaged().plane.as_ref().is_some_and(|p| p.storage.is_some())
++    }
++
+     /// Where it has a storage element the device cannot write without a format: a texture buffer
+     /// whose format's buffer features lack `VK_FORMAT_FEATURE_2_STORAGE_WRITE_WITHOUT_FORMAT_BIT`
+     /// ([`Texels`]' `writes`). An image has a storage view only where its format has the bit
+@@ -8410,7 +8563,7 @@ impl Buffer {
+         let (offset, bytes_per_row) = planes[0];
+         let over = Source::Over(self, offset, bytes_per_row, Unplaced::Copy);
+         let reach = Reach::Index(index);
+-        device.texture_answered(&luma, reach, over, None, Some(answered))
++        device.texture_answered(&luma, reach, over, None, Some(answered), false)
+     }
+ 
+     /// [`Buffer::new_ycbcr_texture`] of `d`, of a format with a second plane of its own
+@@ -8484,7 +8637,7 @@ impl Buffer {
+         };
+         let (offset, bytes_per_row) = planes[0];
+         let over = Source::Over(self, offset, bytes_per_row, Unplaced::Copy);
+-        device.texture_answered(d, Reach::Index(index), over, None, Some(answered))
++        device.texture_answered(d, Reach::Index(index), over, None, Some(answered), false)
+     }
+ 
+     /// No Metal counterpart, as Metal makes every texture over a buffer in place: whether
+@@ -9162,7 +9315,7 @@ impl Device {
              format: plan.format,
              usage: plan.linear_usage(),
              looped: plan.reads_attachments() && self.core().feedback_loop,
@@ -2796,7 +2919,7 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..2a27625c371ec989e14cfb2a58b3ce29
                  && plan.aspects == vk::ImageAspectFlags::COLOR
                  && plan.usage.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT),
              view_formats: plan.view_formats.clone(),
-@@ -9306,6 +9424,7 @@ impl Device {
+@@ -9306,6 +9459,7 @@ impl Device {
                          index,
                          (element, storage, None),
                          looped,
@@ -2804,7 +2927,7 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..2a27625c371ec989e14cfb2a58b3ce29
                      )
                  }?;
                  Some((index, owner))
-@@ -9375,3 +9494,74 @@ impl Texture {
+@@ -9375,3 +9529,74 @@ impl Texture {
          }
      }
  }
@@ -4049,10 +4172,10 @@ index d5e80b66a3f53ef96e97807b8b9383c8e61df177..873ab45385cbe79db09946f62b1a2c5a
 +}
 diff --git a/crates/metal2vulkan-runtime/src/texture/split_storage_gpu.rs b/crates/metal2vulkan-runtime/src/texture/split_storage_gpu.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..35dc922dcb7f35a42f38c0a664bd5596be4af2a9
+index 0000000000000000000000000000000000000000..7f837e326012a6c436658befd17f8373b2f32abc
 --- /dev/null
 +++ b/crates/metal2vulkan-runtime/src/texture/split_storage_gpu.rs
-@@ -0,0 +1,510 @@
+@@ -0,0 +1,808 @@
 +//! Hardware test of translated AIR with real split XR10 storage images.
 +//! The ordinary texture creation/dispatch refusal remains in place.
 +
@@ -4299,7 +4422,10 @@ index 0000000000000000000000000000000000000000..35dc922dcb7f35a42f38c0a664bd5596
 +                    });
 +                    println!(
 +                        "{name}: readback type={memory_type} flags={:#x} map_before={map_before} bytes={} RGB usage={:#x} alpha usage={:#x}",
-+                        flags.as_raw(), req.size, rgb.made_usage.as_raw(), a.made_usage.as_raw()
++                        flags.as_raw(),
++                        req.size,
++                        rgb.made_usage.as_raw(),
++                        a.made_usage.as_raw()
 +                    );
 +                    let pool = v
 +                        .create_command_pool(
@@ -4563,6 +4689,301 @@ index 0000000000000000000000000000000000000000..35dc922dcb7f35a42f38c0a664bd5596
 +        );
 +    });
 +}
++
++/// Exercise real texture homing, descriptor placement, bind-time variant
++/// selection, serial compute hazards, sampled two-plane reads and blit readback.
++/// This is not a public capability yet: only this test requests allocation.
++#[test]
++fn split_storage_native_compute_encoder() {
++    use crate::tests::draw::on_device::{Buffers, run};
++    use crate::{ComputePipelineDescriptor, DispatchType, FunctionDescriptor, StageSource};
++    use metal2vulkan::metal::format::ExtendedRange;
++    use metal2vulkan_devtools::llvm_assemble_text;
++    const W: u32 = 32;
++    const H: u32 = 16;
++    const N: usize = (W * H) as usize;
++    let load = |name: &str, source: &str| {
++        let bc = if let Some(dir) = std::env::var_os("M2V_TEST_SPLIT_AIR_DIR") {
++            std::fs::read(std::path::Path::new(&dir).join(format!("{name}.bc")))
++                .expect("staged AIR")
++        } else {
++            llvm_assemble_text(source).expect("assemble AIR")
++        };
++        crate::Library::from_air(&bc).expect("AIR library")
++    };
++    let readers = load(
++        "fpv_swizzled_reads",
++        include_str!(
++            "../../../metal2vulkan-validation/fixtures/public/engine/fpv_swizzled_reads.ll"
++        ),
++    );
++    let writers = [
++        load(
++            "s23_split_storage_float",
++            include_str!(
++                "../../../metal2vulkan-validation/fixtures/public/engine/s23_split_storage_float.ll"
++            ),
++        ),
++        load(
++            "s23_split_storage_half",
++            include_str!(
++                "../../../metal2vulkan-validation/fixtures/public/engine/s23_split_storage_half.ll"
++            ),
++        ),
++    ];
++    let overwrite = load(
++        "s23_split_storage_overwrite",
++        include_str!(
++            "../../../metal2vulkan-validation/fixtures/public/engine/s23_split_storage_overwrite.ll"
++        ),
++    );
++    each_device("native split storage encoder", |name, _, device| {
++        let core = device.core();
++        let mut d = TextureDescriptor::new(TextureType::Type2D, PixelFormat::RGB10A82PXR10, W, H);
++        d.storage_mode = StorageMode::Private;
++        d.usage = TextureUsage::SHADER_WRITE | TextureUsage::SHADER_READ;
++        let (shape, plan, usage) = device.prepare(&d).expect("plan");
++        if split_storage_plans(core, &d, &shape, usage, plan).is_none() {
++            println!("{name}: SKIPPED: split storage plan unavailable");
++            return;
++        }
++        let _indices = device
++            .grant_indices(crate::IndexClass::Texture, 1, 2)
++            .expect("indices");
++        let make_state = |lib: &crate::Library, entry| {
++            let desc = ComputePipelineDescriptor::new(StageSource::Function(
++                FunctionDescriptor::new(lib.function(entry).expect("entry")),
++            ));
++            device
++                .new_compute_pipeline_state(&desc, |samplers| {
++                    // The read sampler is numbered by the runtime; index zero is reserved.
++                    Ok(vec![0; samplers.len()])
++                })
++                .expect("pipeline")
++        };
++        let reader = make_state(&readers, "fpv_swz_read");
++        let overwrite = make_state(&overwrite, "k");
++        let coords: Vec<u8> = (0..H)
++            .flat_map(|y| (0..W).map(move |x| [x, y]))
++            .flatten()
++            .flat_map(u32::to_le_bytes)
++            .collect();
++        let mut buffers = Buffers::new(&device);
++        let coords = buffers.of(&device, &coords);
++        let out = buffers.of(&device, &vec![0; N * 16]);
++        let out_after = buffers.of(&device, &vec![0; N * 16]);
++        let rgb_out = buffers.of(&device, &vec![0; N * 4]);
++        let ordinary_out = buffers.of(&device, &vec![0; N * 16]);
++        let queue = device.new_command_queue(4).expect("queue");
++        let form = ExtendedRange::Planes { srgb: false };
++        let code = |v, a| form.write_code(v, a).unwrap();
++        for (half, lib) in [false, true].into_iter().zip(&writers) {
++            let writer = make_state(lib, "k");
++            // Ordinary public creation still cannot expose paired storage.
++            let plain = device.new_texture(&d, Some(1)).expect("ordinary XR10");
++            assert!(plain.storage_gap(true, false).is_some());
++            let command = queue.command_buffer().expect("command");
++            let mut enc = command
++                .compute_command_encoder(DispatchType::Serial)
++                .expect("encoder");
++            enc.set_compute_pipeline_state(&writer).unwrap();
++            enc.set_texture(Some(&plain), 0).unwrap();
++            assert!(matches!(
++                enc.dispatch_threads([W, H, 1], [8, 8, 1]),
++                Err(Error::Unsupported(Gap::StorageElement {
++                    slot: Some(0),
++                    ..
++                }))
++            ));
++            enc.end_encoding();
++            drop((command, plain));
++            // Allocate an actual Texture through texture_answered (test-only
++            // candidate switch), not independent raw image handles.
++            let paired = device
++                .texture_answered(&d, Reach::Index(Some(1)), Source::Plain, None, None, true)
++                .expect("paired texture");
++            assert!(paired.split_storage());
++            assert!(paired.storage_gap(true, false).is_some());
++            assert!(paired.inner.imaged().home == vk::ImageLayout::GENERAL);
++            assert!(paired.inner.imaged().plane.as_ref().unwrap().home == vk::ImageLayout::GENERAL);
++            assert!(matches!(
++                paired.new_texture_view(d.pixel_format, TextureType::Type2D, 0..1, 0..1, Some(2)),
++                Err(Error::Unsupported(Gap::TextureView {
++                    kind: TextureViewKind::SecondPlane
++                }))
++            ));
++            // The caller's precompiled ordinary function cannot be
++            // specialized: it must fail before recording a storage write.
++            let function = FunctionDescriptor::new(lib.function("k").expect("writer"));
++            let compiled = core
++                .translator
++                .compile_function(
++                    &function,
++                    &metal2vulkan::pipeline::LoweringInputs::default(),
++                    &metal2vulkan::Budget::standard(),
++                )
++                .expect("ordinary compiled function");
++            let precompiled = device
++                .new_compute_pipeline_state(
++                    &ComputePipelineDescriptor::new(StageSource::Compiled(compiled)),
++                    |samplers| Ok(vec![0; samplers.len()]),
++                )
++                .expect("precompiled state");
++            let command = queue.command_buffer().expect("refusal command");
++            let mut enc = command
++                .compute_command_encoder(DispatchType::Serial)
++                .expect("encoder");
++            enc.set_compute_pipeline_state(&precompiled).unwrap();
++            enc.set_texture(Some(&paired), 0).unwrap();
++            assert!(matches!(
++                enc.dispatch_threads([W, H, 1], [8, 8, 1]),
++                Err(Error::Unsupported(Gap::TwoPlaneUse {
++                    cause: TwoPlaneGap::CompiledFunction
++                }))
++            ));
++            enc.end_encoding();
++            drop((command, precompiled));
++            let mut ordinary_d = d;
++            ordinary_d.pixel_format = PixelFormat::RGBA32Float;
++            let ordinary = device
++                .new_texture(&ordinary_d, Some(2))
++                .expect("ordinary storage");
++            let before = device.counters().metrics();
++            let command = queue.command_buffer().expect("command");
++            let mut enc = command
++                .compute_command_encoder(DispatchType::Serial)
++                .expect("encoder");
++            enc.set_compute_pipeline_state(&writer).unwrap();
++            // The very same pipeline state must switch plain -> split ->
++            // plain -> split, including its cached specialized content.
++            for texture in [&ordinary, &paired, &ordinary, &paired] {
++                enc.set_texture(Some(texture), 0).unwrap();
++                enc.dispatch_threads([W + 3, H + 1, 1], [8, 8, 1])
++                    .expect("write dispatch");
++            }
++            enc.set_compute_pipeline_state(&reader).unwrap();
++            enc.set_texture(Some(&paired), 0).unwrap();
++            enc.set_buffer(Some(&out), 0, 0).unwrap();
++            enc.set_buffer(Some(&coords), 0, 1).unwrap();
++            enc.dispatch_threads([N as u32, 1, 1], [32, 1, 1])
++                .expect("sampled read after write");
++            enc.set_compute_pipeline_state(&overwrite).unwrap();
++            enc.set_texture(Some(&paired), 0).unwrap();
++            enc.dispatch_threads([W + 3, H + 1, 1], [8, 8, 1])
++                .expect("distinct overwrite");
++            enc.set_compute_pipeline_state(&reader).unwrap();
++            enc.set_texture(Some(&paired), 0).unwrap();
++            enc.set_buffer(Some(&out_after), 0, 0).unwrap();
++            enc.set_buffer(Some(&coords), 0, 1).unwrap();
++            enc.dispatch_threads([N as u32, 1, 1], [32, 1, 1])
++                .expect("read after overwrite");
++            enc.end_encoding();
++            // Private textures cannot be read with get_bytes. The normal
++            // blit encoder copies their RGB words to a Shared buffer.
++            let mut blit = command.blit_command_encoder().expect("blit");
++            for (texture, output, unit) in [(&paired, &rgb_out, 4), (&ordinary, &ordinary_out, 16)]
++            {
++                blit.copy_from_texture_to_buffer(
++                    texture,
++                    crate::TexturePlace::default(),
++                    [W, H, 1],
++                    output,
++                    crate::BufferLayout {
++                        offset: 0,
++                        bytes_per_row: (W * unit) as u64,
++                        bytes_per_image: 0,
++                    },
++                )
++                .expect("texture readback");
++            }
++            blit.end_encoding();
++            // Command buffer must hold both images and their descriptor
++            // index after the application's last handle is dropped.
++            drop((ordinary, paired));
++            run(name, &command);
++            let after = device.counters().metrics();
++            assert_eq!(
++                after.two_plane_launches - before.two_plane_launches,
++                5,
++                "{name}: three split writes and two split reads"
++            );
++            // SAFETY: the command completed, and both Shared buffers
++            // contain exactly the copied extents.
++            let rgb =
++                unsafe { std::slice::from_raw_parts(rgb_out.contents().unwrap().as_ptr(), N * 4) };
++            let ordinary_read = unsafe {
++                std::slice::from_raw_parts(
++                    ordinary_out.contents().unwrap().as_ptr().cast::<f32>(),
++                    N * 4,
++                )
++            };
++            let p = out.contents().expect("mapped output").as_ptr();
++            // SAFETY: the command completed and the shared output has N float4s.
++            let decoded = unsafe { std::slice::from_raw_parts(p.cast::<f32>(), N * 4) };
++            let p = out_after.contents().expect("mapped second output").as_ptr();
++            // SAFETY: the command completed and the shared output has N float4s.
++            let decoded_after = unsafe { std::slice::from_raw_parts(p.cast::<f32>(), N * 4) };
++            for y in 0..H {
++                for x in 0..W {
++                    let i = (y * W + x) as usize;
++                    let values = [
++                        x as f32 * 0.125 - 1.5,
++                        y as f32 * 0.25 - 1.,
++                        x as f32 * 0.015625 - 0.25,
++                        y as f32 * 0.125 - 0.25,
++                    ];
++                    assert_eq!(
++                        &ordinary_read[i * 4..i * 4 + 4],
++                        &values,
++                        "{name}: ordinary write {x},{y}"
++                    );
++                    let later = [
++                        values[0] + 1.,
++                        values[1] + 0.5,
++                        values[2] + 0.125,
++                        values[3] + 0.125,
++                    ];
++                    let codes = std::array::from_fn::<_, 4, _>(|c| code(later[c], c == 3));
++                    let expected = (codes[0] << 20) | (codes[1] << 10) | codes[2];
++                    let actual = u32::from_le_bytes(rgb[i * 4..i * 4 + 4].try_into().unwrap());
++                    assert_eq!(actual, expected, "{name}: half={half} final RGB {x},{y}");
++                    for (phase, vals, readback) in [(0, values, decoded), (1, later, decoded_after)]
++                    {
++                        let codes = std::array::from_fn::<_, 4, _>(|c| code(vals[c], c == 3));
++                        let alpha = readback[i * 4 + 3];
++                        assert!(
++                            (alpha - codes[3] as f32 / 255.).abs() < 1e-6,
++                            "{name}: half={half} phase {phase} alpha {x},{y}: {alpha}, code {}",
++                            codes[3]
++                        );
++                        for c in 0..3 {
++                            let expect = (codes[c].min(1022) as f32 - 384.) / 510.;
++                            assert!(
++                                (readback[i * 4 + c] - expect).abs() < 0.002,
++                                "{name}: phase {phase} decoded channel {c} at {x},{y}: {} != {expect}",
++                                readback[i * 4 + c]
++                            );
++                        }
++                    }
++                }
++            }
++            drop(command);
++            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
++            while core.counters.gauges().textures != 0 && std::time::Instant::now() < deadline {
++                std::thread::sleep(std::time::Duration::from_millis(10));
++            }
++            assert_eq!(core.counters.gauges().textures, 0, "{name}: images retired");
++            assert_eq!(
++                core.counters.gauges().descriptor_slots,
++                0,
++                "{name}: texture indices retired"
++            );
++            println!(
++                "{name}: native encoder half={half}: {N} RGB words and alpha bytes match; two distinct serial writes, reads, rebind, refusals and retirement passed"
++            );
++        }
++    });
++}
 diff --git a/crates/metal2vulkan-validation/fixtures/public/engine/s23_split_storage_float.ll b/crates/metal2vulkan-validation/fixtures/public/engine/s23_split_storage_float.ll
 new file mode 100644
 index 0000000000000000000000000000000000000000..49cc33a7bd67e680ab5ae03c2a07ac53a4f5cf3b
@@ -4636,4 +5057,132 @@ index 0000000000000000000000000000000000000000..0c9c650f3265b42486f878d1a0f3d020
 +!1 = !{}
 +!2 = !{!3, !4}
 +!3 = !{i32 0, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.write", !"air.arg_type_name", !"texture2d<half, write>", !"air.arg_name", !"w"}
++!4 = !{i32 1, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint2", !"air.arg_name", !"gid"}
+diff --git a/crates/metal2vulkan-runtime/src/encoder.rs b/crates/metal2vulkan-runtime/src/encoder.rs
+index 61436ec22b3bc94465caddd4170489a790cd131a..b76f9558d83ce95a86df4aea38d03e782b79bd2d 100644
+--- a/crates/metal2vulkan-runtime/src/encoder.rs
++++ b/crates/metal2vulkan-runtime/src/encoder.rs
+@@ -1306,9 +1306,11 @@ impl ComputeCommandEncoder {
+                 }
+             }
+             // The texture slots the kernel writes and does not read that are bound to an 8-bit
+-            // sRGB texture's UNORM twin, which its sRGB variant encodes; with the first's gap,
+-            // where the state has no variant.
++            // sRGB texture's UNORM twin or a paired XR10 storage image, which the
++            // appropriate variant encodes; with the first's gap where the state
++            // has no variant.
+             let mut srgb = 0u128;
++            let mut split_writes = 0u128;
+             let mut first = None;
+             let element = |slot, gap: StorageGap| {
+                 Error::Unsupported(Gap::StorageElement {
+@@ -1324,6 +1326,20 @@ impl ComputeCommandEncoder {
+                 // Its format's own answers, for the writes and reads declared without a format.
+                 let formatless = interface.formatless.contains(&slot);
+                 let unstored = match self.textures.get(slot as usize) {
++                    // Only the function-backed compute variant knows the
++                    // two-plane write encoding. Every other storage use
++                    // continues through storage_gap (and is refused).
++                    Some(Some(texture))
++                        if access == Access::Write
++                            && !read
++                            && formatless
++                            && texture.split_storage()
++                            && !interface.unbound_storage =>
++                    {
++                        split_writes |= 1 << slot;
++                        first = first.or(texture.storage_gap(true, false).map(|gap| (slot, gap)));
++                        None
++                    }
+                     Some(Some(texture)) if access.writes() && !read && texture.encodes() => {
+                         srgb |= 1 << slot;
+                         first = first.or(texture.storage_gap(true, false).map(|gap| (slot, gap)));
+@@ -1352,6 +1368,7 @@ impl ComputeCommandEncoder {
+                 handles,
+                 planes: [planes, 0],
+                 plane_handles,
++                split_writes,
+             };
+             self.facts.chroma = chroma;
+             // The variant of those slots and of the buffers bound at a multiple of 4 below their
+diff --git a/crates/metal2vulkan-runtime/src/kernel_map.rs b/crates/metal2vulkan-runtime/src/kernel_map.rs
+index 7a073d61c95272f6c3787bd44a44a9aa1e9be12c..43a3292e401c3017fd652ffdb49872474f8e858c 100644
+--- a/crates/metal2vulkan-runtime/src/kernel_map.rs
++++ b/crates/metal2vulkan-runtime/src/kernel_map.rs
+@@ -47,8 +47,8 @@ pub(crate) struct KernelKey {
+     pub(crate) chroma: Chroma,
+ }
+ 
+-/// Where a content's functions read a texture that only a function lowered for it reads as
+-/// Metal's texels. Of `GBGR422` or `BGRG422`, which such a function decodes: `slots`' texture
++/// Where a content's functions access a texture whose Metal texels require a
++/// specialized lowering. Of `GBGR422` or `BGRG422`, which such a function decodes: `slots`' texture
+ /// slots bound to one, bit `i` slot `i`, the first a kernel's or a vertex function's and the
+ /// second a fragment function's (`LoweringInputs::chroma_pairs`), and, in `handles`, whether one
+ /// may be reached through a handle, a stage reaching a `float` colour texture so while a 4:2:2
+@@ -58,13 +58,18 @@ pub(crate) struct KernelKey {
+ /// reached through a handle while one lives (`LoweringInputs::two_plane_handles`). A content made
+ /// for a 4:2:2 texture is counted ([`Metric::ChromaContents`]) and each draw or dispatch of one
+ /// too ([`Metric::ChromaLaunches`]); one made for a texture held in two planes likewise
+-/// ([`Metric::TwoPlaneContents`], [`Metric::TwoPlaneLaunches`]).
++/// ([`Metric::TwoPlaneContents`], [`Metric::TwoPlaneLaunches`]). The
++/// split_writes mask independently selects paired compute storage writes;
++/// sampled plane access alone does not imply storage access.
+ #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+ pub(crate) struct Chroma {
+     pub(crate) slots: [u128; 2],
+     pub(crate) handles: bool,
+     pub(crate) planes: [u128; 2],
+     pub(crate) plane_handles: bool,
++    /// Compute slots whose statically bound write-only AIR operations
++    /// encode both XR10 storage planes. Part of the in-memory content key.
++    pub(crate) split_writes: u128,
+ }
+ 
+ impl Chroma {
+@@ -80,7 +85,7 @@ impl Chroma {
+ 
+     /// Whether a content is made for a texture held in two planes: some slot, or a handle.
+     pub(crate) fn two_plane(self) -> bool {
+-        self.planes != [0; 2] || self.plane_handles
++        self.planes != [0; 2] || self.plane_handles || self.split_writes != 0
+     }
+ }
+ 
+diff --git a/crates/metal2vulkan-validation/fixtures/public/engine/s23_split_storage_overwrite.ll b/crates/metal2vulkan-validation/fixtures/public/engine/s23_split_storage_overwrite.ll
+new file mode 100644
+index 0000000000000000000000000000000000000000..59accb65224343dfe2d460f48550b3a95c40de40
+--- /dev/null
++++ b/crates/metal2vulkan-validation/fixtures/public/engine/s23_split_storage_overwrite.ll
+@@ -0,0 +1,31 @@
++; Authored second write with distinct values, to test serial storage hazards.
++target datalayout = "e-p:64:64:64-i1:8:8-i8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v48:64:64-v96:128:128-v192:256:256-v256:256:256-v1024:1024:1024-n8:16:32"
++target triple = "air64_v28-apple-macosx26.0.0"
++define void @k(ptr addrspace(1) %w, <2 x i32> %gid) {
++  %x = extractelement <2 x i32> %gid, i64 0
++  %y = extractelement <2 x i32> %gid, i64 1
++  %xf = uitofp i32 %x to float
++  %yf = uitofp i32 %y to float
++  %r0 = fmul float %xf, 0.125
++  %r = fsub float %r0, 0.5
++  %g0 = fmul float %yf, 0.25
++  %g = fsub float %g0, 0.5
++  %b0 = fmul float %xf, 0.015625
++  %b = fsub float %b0, 0.125
++  %a0 = fmul float %yf, 0.125
++  %a = fsub float %a0, 0.125
++  %c0 = insertelement <4 x float> poison, float %r, i32 0
++  %c1 = insertelement <4 x float> %c0, float %g, i32 1
++  %c2 = insertelement <4 x float> %c1, float %b, i32 2
++  %rgba = insertelement <4 x float> %c2, float %a, i32 3
++  %v = fadd <4 x float> %rgba, zeroinitializer
++  call void @air.write_texture_2d.v4f32(ptr addrspace(1) %w, <2 x i32> %gid, <4 x float> %v, i32 0, i32 2)
++  ret void
++}
++declare void @air.write_texture_2d.v4f32(ptr addrspace(1), <2 x i32>, <4 x float>, i32, i32)
++!air.kernel = !{!0}
++!0 = !{ptr @k, !1, !2}
++!1 = !{}
++!2 = !{!3, !4}
++!3 = !{i32 0, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.write", !"air.arg_type_name", !"texture2d<float, write>", !"air.arg_name", !"w"}
 +!4 = !{i32 1, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint2", !"air.arg_name", !"gid"}
