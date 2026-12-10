@@ -258,3 +258,33 @@ require an integration regression before installing the candidate.
 Do not infer compositor stability or FPS from the isolated probe.
 The earlier architecture-audit debt and other refused shader
 operations remain open. Keep the existing working APK installed.
+
+### Ordered blending phase 5: runtime shared-surface regression
+
+Added a device regression in tests/two_plane_targets.rs, using the owned
+color_groups fixture. It creates a shared buffer with separate XR10
+color and R8 alpha planes using Buffer::new_ycbcr_texture, with a hole at
+color slot 1 and a float reference target at slot 2. The physical inputs
+are slots 0 and 3. Six draws in one encoder alternate ordinary and ordered
+pipelines; the final two ordered draws are compared against a quantized
+reference derived from the float target. All 64 pixels meet the one-code
+tolerance and RGB padding is zero. This regression checks the final
+sequence after an intervening ordinary write, not each intermediate image.
+
+Cross-compiled the device-test suite under --cfg m2v_gpu for Android
+arm64; updated the cfg-gated floor test's feature creation chain for
+ordered color and local read. Ran the new test on S23 Ultra both with
+Termux Turnip and in the app UID using the app-private Vulkan loader:
+1/1 passed in each environment; all resource gauges returned to zero.
+The on-device run was explicitly unvalidated (no Khronos validation
+layer installed). This is a synthetic IOSurface-like shared-buffer
+test, not a test of the actual iOS compositor. Same-image sampled
+feedback mixed with ordered reads remains explicitly refused.
+
+For cross-device reproduction, assemble the owned fixture on the build
+host with llvm-as-22, copy the bitcode and ARM64 test executable, and
+set IDROID_ORDERED_TEST_AIR to the fixture's absolute path. Run
+dynamic_ordered_split_surface_mixed_draws --nocapture --test-threads=1
+with the intended loader and ICD. The first app-UID invocation had
+an incorrect shell-expanded fixture path; the explicit-path rerun
+passed. No installed application data or firmware was replaced.

@@ -843,7 +843,7 @@ index 66108619bb8535f99482214ce4087aab59bd03ca..4e6038dd23655a1837c1c361910655fb
      }
  
 diff --git a/crates/metal2vulkan-runtime/src/tests/floor.rs b/crates/metal2vulkan-runtime/src/tests/floor.rs
-index 945e7bf920e5e959858539e5310fac73acf213fc..f0018467ca02fc21abe53cc2b9e41f83565b5f2f 100644
+index 945e7bf920e5e959858539e5310fac73acf213fc..07e400858127499b4e077788baa45d9767221d6f 100644
 --- a/crates/metal2vulkan-runtime/src/tests/floor.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/floor.rs
 @@ -914,6 +914,31 @@ fn each_low_limit_is_named() {
@@ -910,7 +910,29 @@ index 945e7bf920e5e959858539e5310fac73acf213fc..f0018467ca02fc21abe53cc2b9e41f83
          (["Step-rate feature", "Structure", "Used for"], STEP_RATES),
          (["Min-LOD feature", "Structure", "Used for"], MIN_LOD_CLAMPS),
          (["Fill-mode feature", "Structure", "Used for"], FILL_MODES),
-@@ -2669,3 +2712,72 @@ fn a_device_that_does_not_calibrate_the_host_clock_is_below_the_floor() {
+@@ -2421,6 +2464,8 @@ fn every_device_the_loader_lists_is_above_the_floor() {
+             mut robustness2,
+             mut portability,
+             mut feedback_loop,
++            mut ordered_color,
++            mut local_read,
+             mut divisor,
+             mut border_swizzle,
+             mut linear_attachment,
+@@ -2462,6 +2507,12 @@ fn every_device_the_loader_lists_is_above_the_floor() {
+         if capabilities.feedback_loop {
+             features = features.push_next(&mut feedback_loop);
+         }
++        if capabilities.ordered_color {
++            features = features.push_next(&mut ordered_color);
++        }
++        if capabilities.local_read {
++            features = features.push_next(&mut local_read);
++        }
+         if enabled(ash::khr::vertex_attribute_divisor::NAME)
+             || enabled(ash::ext::vertex_attribute_divisor::NAME)
+         {
+@@ -2669,3 +2720,72 @@ fn a_device_that_does_not_calibrate_the_host_clock_is_below_the_floor() {
      );
      assert!(TIME_DOMAINS[1] == crate::HOST_DOMAIN);
  }
@@ -2413,3 +2435,101 @@ index 77df4474f9aee7d7c1086a7c16224123956fe75b..68827187e68b6cf66c246561eea8c2c1
  pub use graphics::{
      BandPrimitive, BlendState, ColorAttachmentState, GraphicsState, LineBandState,
      TessellationState,
+diff --git a/crates/metal2vulkan-runtime/src/tests/two_plane_targets.rs b/crates/metal2vulkan-runtime/src/tests/two_plane_targets.rs
+index 69d2c1e0d9f53480831dc6427b031b35c3ac6669..73a4b8195d57b9bef0efe777a449d6fe6cb3b357 100644
+--- a/crates/metal2vulkan-runtime/src/tests/two_plane_targets.rs
++++ b/crates/metal2vulkan-runtime/src/tests/two_plane_targets.rs
+@@ -794,4 +794,93 @@ mod on_device {
+             );
+         });
+     }
++
++    /// Exercise the runtime itself, not just an independently constructed
++    /// Vulkan pipeline. The float attachment provides the actual per-pixel
++    /// source value without assuming the interpolation convention of a GPU.
++    #[test]
++    fn dynamic_ordered_split_surface_mixed_draws() {
++        use metal2vulkan::metal::format::{YCbCrMatrix, YCbCrRange};
++        let groups = if let Some(path) = std::env::var_os("IDROID_ORDERED_TEST_AIR") {
++            Library::from_air(&std::fs::read(path).expect("owned preassembled fixture"))
++                .expect("fixture library")
++        } else {
++            library(&engine_dir().join("color_groups.ll")).expect("LLVM assembler required")
++        };
++        let function = |name| StageSource::Function(FunctionDescriptor::new(
++            groups.function(name).expect("function")));
++        each_device("dynamic ordered surface", |name, _, device| {
++            if !device.core().local_read {
++                println!("{name}: SKIPPED: dynamic local read is not enabled");
++                return;
++            }
++            let _indices = device.grant_indices(IndexClass::Texture, 1, 1).expect("index");
++            let mut d = RenderPipelineDescriptor::new(function("cg_cover"));
++            d.fragment = Some(function("cg_five"));
++            // Hole at slot 1, float target at 2, physical alpha slot 3.
++            d.color_attachments[0] = Some(ColorAttachmentDescriptor::new(TWO));
++            d.color_attachments[2] = Some(ColorAttachmentDescriptor::new(PixelFormat::RGBA32Float));
++            let ordinary = state(name, &device, &d);
++            let mut a = d.color_attachments[0].unwrap();
++            a.blending_enabled = true;
++            a.source_rgb_blend_factor = BlendFactor::OneMinusDestinationAlpha;
++            a.source_alpha_blend_factor = BlendFactor::OneMinusDestinationAlpha;
++            a.destination_rgb_blend_factor = BlendFactor::One;
++            a.destination_alpha_blend_factor = BlendFactor::One;
++            d.color_attachments[0] = Some(a);
++            let ordered = state(name, &device, &d);
++            assert_eq!(ordered.inner.compiled.draws.input_slots, 0b1001);
++            let align = |format| device.minimum_linear_texture_alignment(format).expect("alignment");
++            let rows = [u64::from(4 * SIDE).next_multiple_of(align(TWO)),
++                u64::from(SIDE).next_multiple_of(align(PixelFormat::R8Unorm))];
++            let mut alpha = TextureDescriptor::new(TextureType::Type2D, PixelFormat::R8Unorm, SIDE, SIDE);
++            alpha.usage = TARGET;
++            let memory = device.linear_memory_alignment(&alpha).unwrap_or(4096);
++            let at = [0, (rows[0] * u64::from(SIDE)).next_multiple_of(memory)];
++            let buffer = surface(name, &device, at[1] + rows[1] * u64::from(SIDE));
++            let mut two = TextureDescriptor::new(TextureType::Type2D, TWO, SIDE, SIDE);
++            two.usage = TARGET;
++            let target = buffer.new_ycbcr_texture(&two, Some(1),
++                [(at[0], rows[0]), (at[1], rows[1])],
++                (YCbCrRange::Full, YCbCrMatrix::Bt601)).expect("surface texture");
++            let reference = texture(&device, PixelFormat::RGBA32Float, TextureUsage::RENDER_TARGET);
++            let colors = [Some(&target), None, Some(&reference)];
++            let queue = device.new_command_queue(4).expect("queue");
++            let command = queue.command_buffer().expect("command");
++            let mut encoder = command.render_command_encoder(&pass(&colors, Some(CLEAR))).expect("encoder");
++            // ordinary -> ordered (twice) -> ordinary -> ordered (twice).
++            // The final ordinary write is the reference starting value.
++            for pipeline in [&ordinary, &ordered, &ordered, &ordinary, &ordered, &ordered] {
++                encoder.set_render_pipeline_state(pipeline).expect("state");
++                encoder.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0)
++                    .expect("mixed draw");
++            }
++            encoder.end_encoding();
++            run(name, &command);
++            let (words, bytes) = surface_planes(&buffer, at, rows);
++            let tints = read(&reference, 16);
++            for (i, t) in tints.chunks_exact(16).enumerate() {
++                let f = |c: usize| f32::from_le_bytes(t[4*c..4*c+4].try_into().unwrap());
++                let src = [f(2), f(3), f(0), f(1)]; // color 2 is tint.zwxy
++                let mut want = codes(src);
++                for _ in 0..2 {
++                    let weight = 1.0 - want.1 as f32 / 255.0;
++                    let rgb = std::array::from_fn(|c| {
++                        (want.0[c].min(1022) as f32 + 510.0 * weight *
++                            through_half(src[c]).clamp(-384.0/510.0,638.0/510.0))
++                            .round_ties_even().clamp(0.0,1023.0) as u32
++                    });
++                    let a = (want.1 as f32 + (255-want.1) as f32 *
++                        through_half(src[3]).clamp(0.0,1.0)).round_ties_even() as u32;
++                    want = (rgb,a);
++                }
++                let (rgb, top) = word(&words, i);
++                assert_eq!(top, 0, "{name}: pixel {i} padding");
++                assert!(near((rgb, bytes[i] as u32), want),
++                    "{name}: pixel {i}: got {:?}, want {want:?}", (rgb,bytes[i]));
++            }
++            println!("{name}: mixed ordered/ordinary surface draws, {} pixels checked", SIDE*SIDE);
++        });
++    }
++
+ }
