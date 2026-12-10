@@ -635,3 +635,46 @@ Do not lift StorageElement refusals until those are proven.
 Shared/IOSurface and feedback layouts remain open. No new APK
 installed; the user bug reports remain the next large-update
 acceptance tests.
+
+### CP2: split-plane storage phase 4 — translated AIR hardware readback
+
+Added authored float4/half4 AIR fixtures and a test-only runtime integration
+test, translated and linked against the actual device profile. It uses the
+candidate paired image allocation, real descriptor banks and the runtime
+compute pipeline builder. Raw Vulkan command recording is intentional:
+normal Metal texture creation and encoder variant selection remain disabled
+for this format. Both planes are cleared to a sentinel, transitioned to
+GENERAL, dispatched, synchronized to transfer and copied to host memory.
+The test compares exact packed RGB words and alpha bytes against
+ExtendedRange::Planes.write_code, including zero padding, negative values,
+saturation and rounding ties. It dispatches beyond both image extents and
+tests equal dimensions, short alpha, short RGB and a null resource ID.
+Texture, pipeline and descriptor gauges must return to zero.
+
+Kali Android ARM64 test build passed. On SM-S918B / Turnip Adreno 740:
+initial six-case version passed; extended eight-case version observed one
+failure on its first invocation (half4, RGB width 31, alpha width 32,
+coordinate 4,1: RGB word 0 instead of 2336). The subsequent 13 consecutive
+Termux invocations passed all eight cases, each comparing 4064 RGB words
+and 4064 alpha bytes. A separate run under run-as dev.idroid.panel, using
+the packaged Turnip test driver, passed all eight cases and resource
+retirement checks. The first failure remains unexplained; successful
+repetitions do not establish deterministic correctness. No comparison
+tolerance or automatic retry was introduced to mask it.
+
+The actual device-linked float and half SPIR-V from Termux and app sandbox
+were byte-identical and each passed spirv-val --target-env vulkan1.3 on Kali.
+Vulkan Validation Layer remains unavailable. Runs use the existing
+uncalibrated-GPU mode; without it the runtime refuses the missing
+calibrated-timestamp floor. Existing split descriptor ownership regression
+passed all three usage combinations, and ordered framebuffer fetch and
+mixed ordered/ordinary surface draw regressions passed 192 and 64 pixels
+respectively (after staging their existing AIR fixtures).
+
+No production specialization, texture or synchronization path enabled;
+no cache version bump is needed for these test-only additions. The
+intermittent mismatch is a release gate: investigate its source (including
+test synchronization/readback and driver behavior) before runtime
+activation. IOSurface, normal encoder synchronization, unsupported
+read_write/handle/mip variants, real guest shader scenarios and UI
+performance remain unverified. No APK installed or guest data modified.
