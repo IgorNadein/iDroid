@@ -9,6 +9,7 @@
 #include <atomic>
 
 #include "trap.h"
+#include "thread_credentials.h"
 
 namespace idroid::proc {
 
@@ -51,16 +52,9 @@ bool poll_children();
 // The host pids of the guest processes that run (up to cap). Returns how many.
 int host_pids(int32_t* out, int cap);
 
-// This process's credentials (XNU keeps them per process, across fork and exec).
-struct Cred {
-  uint32_t ruid, euid, svuid, rgid, egid, svgid;
-};
-// The calling thread's: the process's, unless the thread has assumed another identity
-// (settid, pthread_setugid_np), which then is what it acts as.
+// The calling thread's effective identity, or its process credentials.
 Cred& cred();
-// settid: the calling thread takes uid/gid as its identity, or with both 0xffffffff goes
-// back to the process's. Errno-style result: 0, or EPERM (not the superuser, already
-// assuming one, or nothing to go back from).
+// settid: superuser-only thread identity switch, no nesting.
 int assume_identity(uint32_t uid, uint32_t gid);
 // --guest-env KEY=VALUE: added to the environment of every program spawned or exec'd
 // (debugging: OS_ACTIVITY_DT_MODE=1 sends os_log to stderr, which the trap log shows).
