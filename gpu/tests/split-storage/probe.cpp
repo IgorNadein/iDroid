@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <vector>
 
@@ -87,7 +88,9 @@ Image make_image(VkFormat format, VkImageTiling tiling, VkImageUsageFlags usage)
   return im;
 }
 int main(int argc, char** argv) {
-  if (argc != 2) return 2;
+  if (argc < 2 || argc > 3) return 2;
+  const bool clear_only = argc == 3 && std::strcmp(argv[2], "--clear-only") == 0;
+  if (argc == 3 && !clear_only) return 2;
   auto app = init<VkApplicationInfo>(VK_STRUCTURE_TYPE_APPLICATION_INFO);
   app.apiVersion = VK_API_VERSION_1_3;
   auto ic = init<VkInstanceCreateInfo>(VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO);
@@ -237,25 +240,42 @@ int main(int argc, char** argv) {
         auto& b = barriers[i];
         b = init<VkImageMemoryBarrier>(VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER);
         b.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-        b.newLayout = VK_IMAGE_LAYOUT_GENERAL;
-        b.dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        b.newLayout = clear_only ? VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL;
+        b.dstAccessMask = clear_only ? VK_ACCESS_TRANSFER_WRITE_BIT : VK_ACCESS_SHADER_WRITE_BIT;
         b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
         b.image = images[i].image;
         b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
       }
-      vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0,
-                           nullptr, 0, nullptr, 2, barriers);
-      vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
-      vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline_layout, 0, 1, &set, 0, nullptr);
-      vkCmdDispatch(cmd, W / 8, H / 8, 1);
+      vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                           clear_only ? VK_PIPELINE_STAGE_TRANSFER_BIT : VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                           0, 0, nullptr, 0, nullptr, 2, barriers);
+      if (clear_only) {
+        VkClearColorValue white{};
+        for (auto& f : white.float32) f = 1.f;
+        for (const auto& b : barriers)
+          vkCmdClearColorImage(cmd, b.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                               &white, 1, &b.subresourceRange);
+        for (auto& b : barriers) {
+          b.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+          b.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+          b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+          b.dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        }
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                             0, 0, nullptr, 0, nullptr, 2, barriers);
+      } else {
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline_layout, 0, 1, &set, 0, nullptr);
+        vkCmdDispatch(cmd, W / 8, H / 8, 1);
+      }
       for (auto& b : barriers) {
         b.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
         b.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-        b.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        b.srcAccessMask = clear_only ? VK_ACCESS_TRANSFER_WRITE_BIT : VK_ACCESS_SHADER_WRITE_BIT;
         b.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
       }
-      vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0,
-                           nullptr, 0, nullptr, 2, barriers);
+      vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                           VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 2, barriers);
       for (unsigned i = 0; i < 2; ++i) {
         VkBufferImageCopy copy{};
         copy.bufferOffset = i ? 4 * N : 0;
@@ -284,6 +304,7 @@ int main(int argc, char** argv) {
         unsigned expected = (code(v(int(i % 257) - 128)) << 20) | (code(v(int((i * 3) % 257) - 128)) << 10) |
                             code(v(int((i * 7) % 257) - 128));
         unsigned a = unsigned(std::clamp(std::nearbyint(v(int(i % 193) - 32) * 255.f), 0.f, 255.f));
+        if (clear_only) { expected = UINT32_MAX; a = 255; }
         if (rgb[i] != expected || alpha[i] != a) {
           if (bad < 5) std::printf("mismatch %u: %08x/%u != %08x/%u\n", i, rgb[i], alpha[i], expected, a);
           ++bad;
@@ -297,7 +318,7 @@ int main(int argc, char** argv) {
       }
     }
   }
-  std::printf("Split storage: %u configurations, %u pixels, %u mismatches\n", tested, tested * N, bad);
+  std::printf("Split storage %s: %u configurations, %u pixels, %u mismatches\n", clear_only ? "clear-only" : "compute", tested, tested * N, bad);
   vkUnmapMemory(dev, memory);
   vkDestroyCommandPool(dev, commands, nullptr);
   vkDestroyBuffer(dev, buffer, nullptr);

@@ -91,3 +91,21 @@ extended run observed one mismatch; 13 subsequent Termux runs and one
 app-UID run passed. Linked modules passed SPIR-V validation, but Vulkan
 validation was unavailable. See docs/s23-stability-roadmap.md for the
 open stability gate and scope limitations.
+
+### Stability controls (2026-12-10 fork audit)
+
+The independent probe accepts `--clear-only` after the SPIR-V argument.
+It performs clear, layout transitions and readback without a dispatch.
+The runtime test binary also exposes `split_storage_clear_only_gpu_readback`,
+`split_storage_dedicated_gpu_readback` and
+`split_storage_dedicated_clear_only_gpu_readback`. The latter two allocate
+dedicated images using a test-only allocation choice, not a product policy.
+
+After staging the runtime binary and fixture files as above:
+
+    sh stress-translated.sh ./runtime-test ./stress-logs 24
+
+Alternates baseline and TU_DEBUG=noubwc (test process only) and tests both
+translated and no-dispatch controls. Every failure/skip is reported, logs
+are retained, and any nonpassing run makes the command exit nonzero.
+No driver defaults are modified. See the fork audit for observed results.

@@ -678,3 +678,27 @@ test synchronization/readback and driver behavior) before runtime
 activation. IOSurface, normal encoder synchronization, unsupported
 read_write/handle/mip variants, real guest shader scenarios and UI
 performance remain unverified. No APK installed or guest data modified.
+
+### CP2: fork audit and readback stability gate
+
+See [s23-fork-integration-audit.md](s23-fork-integration-audit.md) for the
+snapshot, commit-by-commit decisions, licensing, integrated kernel fixes and
+CP3/CP4/CP5 candidates. Retained our ordered read and split-write implementation.
+Integrated edge-origin lifetime, checked IOSurface element-row layout and
+Darwin thread identity restore; host and Android ARM64 component tests and
+full kernel build passed. Real guest regressions pending; no APK upgrade.
+
+On SM-S918B/Turnip the previous intermittent GPU mismatch is reproducible:
+19/24 baseline translated runs passed vs 24/24 with TU_DEBUG=noubwc.
+Interleaved batch: 11/12 baseline translated, 12/12 noubwc translated,
+12/12 clear-only in each mode. A separate baseline clear-only run failed.
+Dedicated-allocation controls: 22/24 translated, 23/24 clear-only passed.
+Independent Vulkan clear-only and compute probe each passed 24/24 runs
+(four configurations/run). A failure without dispatch or when resource ID
+is null excludes AIR execution as a necessary condition, and the dedicated
+control excludes pooled suballocation as a necessary condition. It does
+not isolate the cause to UBWC. Keep all failures visible, no automatic retry,
+do not disable compression globally or enable split storage in production.
+The next task is to minimize the transfer clear/readback failure across
+identical Vulkan setup, then finish the runtime storage synchronization.
+No Vulkan validation layer available and no performance claims from these tests.
