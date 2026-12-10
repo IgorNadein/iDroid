@@ -116,3 +116,32 @@ render pass path does not currently bind the split alpha plane. Next
 integrate the ordered input-attachment path in the runtime and translator,
 then run native runtime and actual compositor regressions. The fixture
 does not prove Metal half-tile precision or correctness on guest IOSurfaces.
+
+### Ordered input-attachment integration, phase 1
+
+The runtime now queries and enables ordered color attachment access only
+when the physical device lists EXT or ARM and reports the color feature.
+EXT is preferred when both are listed; depth and stencil ordered-access
+features are not enabled. The enabled set passed to the translator matches
+the actual device creation chain. The existing render-pass own-input form
+sets both the subpass and pipeline rasterization-order flags where supported.
+The no-input form and the dynamic-rendering feedback-loop route are unchanged.
+Runtime version advanced 2595 -> 2596 for the changed execution behavior.
+
+Host results: 42 floor and 5 feature-enable tests passed. The wider runtime
+suite ran 264 tests: 261 passed, 2 intentionally ignored child-process
+fixtures, 1 failed source architecture audit (tests::one_path).
+All findings are in the previously committed compatibility patch:
+Qualcomm fill workaround, opt-in uncalibrated Android GPU mode, and
+SPIR-V dump diagnostics. They are technical debt, not waived or hidden.
+The audit itself remains unchanged. Android GPU build is tracked separately;
+real-device runtime startup and render-pass regressions remain pending.
+
+This is infrastructure for the ordered split-plane implementation, not the
+TwoPlaneBlend fix. Adreno reports the feedback loop as well, so its current
+dynamic rendering path is deliberately unchanged. Next stage: add an ordered
+render-pass variant for passes requiring programmable blends, even on a
+feedback-capable GPU; bind the alpha-plane input attachment, carry the
+variant through the pipeline key and runtime compatibility checks, and
+lower the actual destination-over equation. Do not select it for incompatible
+views or layouts, and do not silently permit the refused descriptor.
