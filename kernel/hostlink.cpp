@@ -1,5 +1,6 @@
 #include "signals.h"
 #include "hostlink.h"
+#include "scanout_pixel.h"
 
 #include <arpa/inet.h>
 #include <fcntl.h>
@@ -136,6 +137,17 @@ uint64_t scan(std::vector<uint8_t>* out, uint32_t* width, uint32_t* height) {
   for (uint32_t y = 0; y < p.height; ++y) {
     const uint8_t* s = p.bgra + y * p.bytes_per_row;
     uint32_t x = 0;
+    if (p.pixel_format == kXR10Format) {
+      // The panel is an opaque SDR output. XR code 384 is black, 894 is
+      // white; the separate alpha plane is deliberately not displayed.
+      for (; x < p.width; ++x, s += 4, d += 4) {
+        uint32_t px;
+        memcpy(&px, s, 4);
+        h0 = (h0 ^ px) * kPrime;
+        xr10_to_rgba8(px, d);
+      }
+      continue;
+    }
 #ifdef __aarch64__
     for (; x + 16 <= p.width; x += 16, s += 64, d += 64) {
       uint8x16_t v0 = vld1q_u8(s);

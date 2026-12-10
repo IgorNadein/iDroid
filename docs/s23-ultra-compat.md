@@ -148,3 +148,19 @@ the updated APK, moving only the regenerable IconsCache to a backup directory,
 and restarting CPU mode, real application icons appeared, with zero observed
 IconServices faults during the initial boot. GPU color corruption, wallpaper
 and widget rendering still need independent validation.
+
+## XR10 panel readback colour fix
+
+After the shared-memory fix, IconServices stayed alive on Turnip but colour
+bands remained even in Settings. Scanout instrumentation confirmed that the
+GPU compositor presents a two-plane 'b3a8' IOSurface (1170x2532, colour row
+4736 bytes), whereas hostlink always interpreted its words as BGRA8.
+Decode plane 0 as BGR10 XR (blue bits 0-9, green 10-19, red 20-29; nominal
+SDR codes 384..894), use the plane's own offset and stride, and clamp to
+opaque RGBA8 for the existing panel protocol. Keep the BGRA8 path unchanged.
+The host regression covers every 10-bit code and the packed RGB order.
+After building and installing the signed APK in place, a guest panel capture
+showed normal wallpaper, icon colours and Dock with the GPU host active.
+This is an SDR readback conversion, not full HDR/colour-space management.
+Widgets still appear blank and animation speed and stability need further
+verification; the unsupported FetchedAttachment draw is not fixed here.

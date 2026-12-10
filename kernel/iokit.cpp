@@ -803,12 +803,21 @@ void present(uint32_t swap_id, uint32_t surface_id, bool by_host = false, bool* 
       iosurface::unhold(surface_id);
       return;
     }
+    static std::atomic<uint32_t> last_format{0};
+    if (last_format.exchange(lay.pixel_format) != lay.pixel_format) {
+      logf("framebuffer: scanout format %#x %ux%u row %llu planes %u", lay.pixel_format, w, h,
+           (unsigned long long)lay.bytes_per_row, lay.plane_count);
+    }
     uint32_t old;
     {
       std::lock_guard<std::mutex> hold(g_front.lock);
       old = g_front.id;
       g_front.id = surface_id;
-      g_front.picture = {static_cast<const uint8_t*>(base), w, h, lay.bytes_per_row};
+      // b3a8 stores packed XR10 colour words in plane 0, with alpha in plane 1.
+      const bool xr = lay.pixel_format == hostlink::kXR10Format && lay.plane_count == 2;
+      g_front.picture = {static_cast<const uint8_t*>(base) + (xr ? lay.planes[0].offset : 0),
+                         w, h, xr ? lay.planes[0].bytes_per_row : lay.bytes_per_row,
+                         lay.pixel_format};
     }
     if (old) iosurface::unhold(old);
   }
