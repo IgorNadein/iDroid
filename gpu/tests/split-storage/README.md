@@ -188,3 +188,15 @@ writeback before a blit that reads the backing buffer, and reloading
 the planes after a GPU buffer write. In-place remains zero-copy.
 Do not count a skipped case as a pass. Mixed and imported images
 are still outside this qualification.
+
+### Mixed placement regression
+
+The surface filter now runs four tests (both in place, both copied,
+RGB copied only, alpha copied only). The nonzero buffer offset and
+separate alias buffer must preserve the same bytes and sampled values.
+For the fixed 15-dispatch workload the expected copy counts are
+0/34/17/17 respectively. No skipped case counts as qualification.
+A whole-buffer-span negative control produced 21 instead of 17
+copies in both mixed modes. See the roadmap for the intermittent
+old and new driver readback failures; successful surface cases do
+not independently qualify all GPU transfer paths.

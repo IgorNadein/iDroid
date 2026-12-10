@@ -931,3 +931,72 @@ qualification rather than assuming a test-owned Shared buffer is
 equivalent to a live guest surface. ADB has no connected device.
 No driver was installed, no APK updated, no public storage capability
 enabled.
+
+### CP2: mixed XR10 surface storage integration gate
+
+All four placements are now qualified in the test-only surface path:
+both in place, both copied, and either plane copied independently.
+The preflight selects each plane's existing Unplaced policy separately
+after verifying disjoint full allocation/copy ranges. No driver-specific
+placement override is introduced. Ordinary public creation still
+refuses paired storage.
+
+TextureObject::in_place_span now returns a linear image's full bound
+allocation range, including padding, when it fits inside the named
+buffer. The conservative whole-buffer fallback remains for other
+representations and legacy allocations extending beyond that buffer.
+This affects copy tracking, not hazard identity. Disjoint sibling
+images no longer spuriously invalidate one another. Compute Accesses
+includes both physical hazard identities for a paired storage texture,
+deduplicating equal identities; host-write detection also includes an
+in-place alpha plane when RGB is copied. Both planes share the same
+backing buffer for host coherence.
+
+The four split_storage_surface_* tests retain the previous checks
+and now use nonzero buffer offsets and two distinct Buffer objects
+over the same block span for the snapshot and alpha-row blit. They
+verify actual plane offsets, exact RGB/alpha bytes, sampled values,
+guard regions, copied row padding, partial preservation, host updates,
+GPU alias read/write, and zero texture/index gauges. Copy counts are
+exact: 0, 17, 17, 34 for zero, one, one, and two copied planes in
+the 15-dispatch workload. The negative control using the former
+whole-buffer span (on 26.3.2, v1, zero buffer offset) produced 21
+copies instead of 17 for each mixed case; pixel comparisons still
+passed. This proves an avoidable copy cost, not by itself a pixel
+corruption bug. The control was restored before v2.
+
+Results with active Khronos validation, synchronization validation
+requested:
+- v2: all four surface modes passed 4/4 invocations on 26.3.2.
+  On 26.0.6, 2/4 invocations passed; two had RGB sample mismatches
+  (one both-copied subsequent host update and one RGB-copied initial
+  read; code zero decoded as -0.7529412, raw backing bytes correct).
+  Both mixed alpha-copied and in-place tests passed every time.
+  Old-driver diagnostic TU_DEBUG=noubwc passed 4/4 full surface suites.
+- v1: existing over_aliases, over_reads, over, copy_over groups
+  passed on 26.3.2 (14 tests total). Some inapplicable device paths
+  are explicitly not exercised by those tests. Both ordered regressions
+  passed on both drivers with v2.
+- A separate low-level regression appeared on 26.3.2: v2 full
+  split_storage_gpu group 8/9, with dedicated GPU readback showing
+  256 wrong RGB pixels, alpha correct. Isolated A/B on the previous
+  copied-surface-v3 binary 5/5, current mixed-storage-v2 3/5.
+  One isolated failure was the nil-resource case, which should not
+  change the clear. This test does not use surface copy/hazard
+  bookkeeping, and cause is not yet isolated. Its early assertion
+  also leaked a test-owned pipeline (VUID-vkDestroyDevice-device-05137).
+- v3 changes only diagnostic assertion timing: collect readback
+  mismatches across all cases, retire pipelines/images/descriptors,
+  then fail, so mismatch does not itself produce a leaked pipeline.
+  Four isolated dedicated readback runs passed with default settings,
+  four with diagnostic noubwc, and final full group passed 9/9.
+  The separate four-mode suite also passed 4/4 tests. These passes
+  do not erase the earlier failures or qualify the new driver.
+  No global UBWC override is adopted.
+
+Android ARM64 test/non-test builds passed. Logs: mixed-storage-logs.
+Next: isolate the remaining transfer/readback instability and qualify
+actual guest backing ownership (the Android app and imported memory
+are not tested; ADB remains unavailable). The app-local candidate
+driver is not installed. No APK updated. Production split storage,
+render-target/write combinations and imported allocations remain gated.
