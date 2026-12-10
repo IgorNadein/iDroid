@@ -14,6 +14,7 @@ import android.view.MotionEvent;
 import android.view.SurfaceHolder;
 import android.view.SurfaceView;
 import android.view.Window;
+import android.view.WindowInsets;
 import android.view.WindowManager;
 
 import java.nio.ByteBuffer;
@@ -63,6 +64,9 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     private long readyAt, framesAtReady, framesSeen, lastFrameAt, firstFrameAt;
     private long linkFrames;           // guarded by lock: the ones the link brought
     private final RectF screen = new RectF();
+    // Android reserves the physical top/bottom edges for mandatory gestures.
+    // Keep the virtual iPhone's gesture origins inside the touchable region.
+    private int gestureTop, gestureBottom; // guarded by lock
     private final Paint bitmapPaint = new Paint(Paint.FILTER_BITMAP_FLAG);
     private final Paint textPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final int[] pointerOfFinger = new int[MAX_FINGERS];
@@ -134,12 +138,36 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         synchronized (lock) {
             if (frame != null) aspect = (float) frame.getWidth() / frame.getHeight();
         }
-        float w = Math.min(width, height * aspect), h = w / aspect;
-        float left = (width - w) / 2, top = (height - h) / 2;
         synchronized (lock) {
-            screen.set(left, top, left + w, top + h);
+            PanelGeometry.Bounds b = PanelGeometry.fit(width, height, aspect, gestureTop, gestureBottom);
+            screen.set(b.left, b.top, b.right, b.bottom);
         }
         placeLayer();
+    }
+
+    @Override
+    public WindowInsets onApplyWindowInsets(WindowInsets insets) {
+        int top = 0, bottom = 0;
+        if (android.os.Build.VERSION.SDK_INT >= 30) {
+            android.graphics.Insets mandatory = insets.getInsetsIgnoringVisibility(
+                    WindowInsets.Type.mandatorySystemGestures());
+            top = mandatory.top;
+            bottom = mandatory.bottom;
+        } else if (android.os.Build.VERSION.SDK_INT >= 29) {
+            android.graphics.Insets mandatory = insets.getMandatorySystemGestureInsets();
+            top = mandatory.top;
+            bottom = mandatory.bottom;
+        }
+        // An extra narrow touchable strip outside the guest edge allows a
+        // finger to begin at y=0/1 without entering Android's reserved region.
+        int rim = Math.round(8 * getResources().getDisplayMetrics().density);
+        synchronized (lock) {
+            gestureTop = top > 0 ? top + rim : 0;
+            gestureBottom = bottom > 0 ? bottom + rim : 0;
+        }
+        layoutScreen(getWidth(), getHeight());
+        draw();
+        return super.onApplyWindowInsets(insets);
     }
 
     /** Where the GPU's own pictures go, when the host sends those (DisplayLink), and how much they show. */
@@ -325,7 +353,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             if (wasUp) downSince = now;
         }
         if (isConnected) postDelayed(() -> { draw(); keepMoving(); }, READY_AT_LATEST_MS);
-        if (!isConnected) java.util.Arrays.fill(pointerOfFinger, -1);
+        if (!isConnected) post(this::resetFingers);
         draw();
         post(this::keepMoving);
     }
@@ -349,12 +377,20 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
 
     // ---- touches ----
 
+    private void resetFingers() {
+        java.util.Arrays.fill(pointerOfFinger, -1);
+        ++backGeneration;
+        backFinger = -1;
+        backEnding = false;
+        waking = false;
+    }
+
     private int fingerOf(int pointerId, boolean assign) {
         for (int f = 0; f < MAX_FINGERS; ++f)
             if (pointerOfFinger[f] == pointerId) return f;
         if (assign)
             for (int f = 0; f < MAX_FINGERS; ++f)
-                if (pointerOfFinger[f] < 0) {
+                if (pointerOfFinger[f] == -1) {
                     pointerOfFinger[f] = pointerId;
                     return f;
                 }
@@ -373,10 +409,11 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     private void send(long nanos, int finger, int phase, float px, float py) {
         float x, y;
         synchronized (lock) {
-            x = (px - screen.left) / screen.width();
-            y = (py - screen.top) / screen.height();
+            if (screen.width() <= 0 || screen.height() <= 0) return;
+            x = PanelGeometry.normalize(px, screen.left, screen.right);
+            y = PanelGeometry.normalize(py, screen.top, screen.bottom);
         }
-        link.touch(nanos, finger, phase, Math.max(0f, Math.min(1f, x)), Math.max(0f, Math.min(1f, y)));
+        link.touch(nanos, finger, phase, x, y);
     }
 
     // ---- Android's back ----
@@ -393,6 +430,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     private static final int BACK_END_STEPS = 4;
     private static final long BACK_END_STEP_MS = 12;
     private int backFinger = -1;       // main thread: the slot of the swipe under way
+    private long backGeneration;       // invalidate delayed completion after a disconnect
     private boolean backEnding;        // main thread: it is moving to its end
     private float backX, backY;        // where it is on the panel, 0..1
 
@@ -419,7 +457,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         if (!backHeld() || backEnding) return;
         float x;
         synchronized (lock) {
-            x = (touchX - screen.left) / screen.width();
+            x = PanelGeometry.normalize(touchX, screen.left, screen.right);
         }
         backX = Math.max(0f, Math.min(1f, x));
         backY = panelY(touchY);
@@ -435,11 +473,12 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         if (!backHeld() || backEnding) return;
         backEnding = true;
         final int f = backFinger;
+        final long generation = ++backGeneration;
         final float from = backX, to = commit ? Math.max(backX, BACK_COMMIT_X) : 0f;
         for (int s = 1; s <= BACK_END_STEPS; ++s) {
             final int step = s;
             postDelayed(() -> {
-                if (backFinger != f || !backHeld()) return;
+                if (generation != backGeneration || backFinger != f || !backHeld()) return;
                 backX = from + (to - from) * step / BACK_END_STEPS;
                 link.touch(0, f, PanelLink.MOVE, backX, backY);
                 if (step == BACK_END_STEPS) {
@@ -467,7 +506,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
 
     private float panelY(float py) {
         synchronized (lock) {
-            return Math.max(0f, Math.min(1f, (py - screen.top) / screen.height()));
+            return PanelGeometry.normalize(py, screen.top, screen.bottom);
         }
     }
 

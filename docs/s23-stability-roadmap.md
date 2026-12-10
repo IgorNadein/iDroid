@@ -327,3 +327,59 @@ Keep candidate installed for further testing. Next address these two
 classes of missing rendering operations, then extended sleep/wake,
 app transitions and mixed interaction, and profile frame transfer.
 No guest shader binaries or private screenshots are committed.
+
+### User-reported bugs and Android gesture boundary (2026-12-10)
+
+User's screenshots show localized multicolored corruption in the upper
+part of the expanded Information & Reading App Library category, while
+the lower icons and backdrop look recognizable. A second screenshot
+shows large white widget placeholders and a corrupted strip near the
+top. Treat these as separate correctness regressions from the earlier
+whole-screen XR10 scanout decoding issue; exact cause not established.
+Additional reported issues: native iOS keyboard fails to appear, home/
+minimize gestures unreliable, intermittent slowdown. All remain release
+blockers; short Control Center regressions do not close them.
+
+Saved private kernel and GPU logs before updating. They still show
+FetchedAttachment (luma_boost_lph) and StorageElement (split XR10,
+backdrop_capture_compute_tile_lph), plus existing MobileInstallation
+helper credential restore abort and other daemon errors. These may
+help explain missing content, but a causal link to the keyboard or
+widgets has not been demonstrated. No screenshot or guest binary is
+committed.
+
+Android's actual mandatory bottom gesture inset on this S23 Ultra is
+90 px at 1080x2316, density 450. The full-screen guest previously
+extended into this region. PanelGeometry now fits the guest's complete
+aspect-preserving rectangle between the mandatory vertical insets,
+plus an 8dp touchable rim outside each reserved edge. This intentionally
+adds narrow black margins; Android navigation remains available and
+the virtual gesture starts above it. Both the raw panel bitmap and GPU
+layer use the same rectangle and touch transform. Synthetic back
+gestures no longer use a finger slot that ordinary touches may steal;
+disconnect resets touch state on the UI thread and invalidates queued
+back-completion callbacks. Degenerate layout dimensions are guarded.
+
+Host Java regression: four viewport shapes plus invalid dimensions
+passed. APK built and installed in-place (no user data cleared);
+fresh home-ready 14 seconds after start. Actual Android screenshot
+shows nonblack guest bounds (66,151)-(1014,2203), outside the reserved
+bottom strip (starts at 2226). Real Android tap opened guest Settings.
+A swipe from the lower touchable strip did not conclusively demonstrate
+return home; Android focus subsequently changed to ChatGPT, and the
+follow-up direct guest capture timed out with the app backgrounded.
+The gesture change is thus a mitigation with working geometry, not
+a closed functional bug. No compositor abort recorded in that check.
+Candidate retained, previous APK available for rollback.
+
+Next acceptance tests:
+- App Library category open/close, widgets page, and raw guest capture
+  versus Android panel screenshot at the same state to localize artifact.
+- Native iOS keyboard in Settings search and Notes; distinguish a
+  missing keyboard window/service from invisible GPU output.
+- Verify Android-to-guest home gesture starts at the *virtual* bottom
+  edge, repeated from an app and with app switching, not just panel.py.
+- Exercise remaining XR fetch/storage paths with original synthetic
+  fixtures, then the actual screens; do not hide missing widgets.
+- Repeat frame pacing and extended mixed interaction once correctness
+  blockers are resolved.
