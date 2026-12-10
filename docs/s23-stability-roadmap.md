@@ -288,3 +288,42 @@ dynamic_ordered_split_surface_mixed_draws --nocapture --test-threads=1
 with the intended loader and ICD. The first app-UID invocation had
 an incorrect shell-expanded fixture path; the explicit-path rerun
 passed. No installed application data or firmware was replaced.
+
+### First installed candidate: 5ebc476 (2026-12-10)
+
+Installed the cumulative candidate with adb install -r, retaining guest
+data. Saved the exact previous APK locally and verified its SHA-256
+against the known rollback APK. Candidate SHA-256:
+5dc8879ebb3e41498e4801e8d78182620c558b035d3ebdb148d5e6fae71f4414.
+Fresh home-ready appeared 11 seconds after startup; GPU host listening.
+No compositor abort recorded in startup logs.
+
+On SM-S918B, repeated the same four home gestures as the baseline:
+86 changed frames in 6.062 s (14.19 delivered FPS versus 10.49 earlier,
+roughly +35%); median gaps 65.51, 64.60, 62.09, 70.82 ms; max 88.06 ms
+versus 219.25 ms. No compositor faults or panel disconnects. Includes
+settle periods and extra panel TCP client; single run, not sustained GPU
+FPS or an isolated benchmark of any one change.
+
+Five Control Center open/return cycles plus three additional cycles
+selecting the Favorites page all completed, with fresh panel frames and
+no logged backboardd abort or breakpoint. Screenshots of the network
+and Favorites pages show wallpaper blur, though some icons/effects
+are still missing. No new TwoPlaneBlend, DualSourceBlending or
+ColorWrites refusal found in these logs. This is a short regression,
+not the 30-minute stability gate, and not a clean Vulkan-layer run.
+
+Remaining real guest refusals:
+- Draw-FetchedAttachment: luma_boost_lph, requires resolving the
+  actual attachment's view/usage/plane requirements. The existing
+  sampled fetch path refuses absent shadow/feedback access or a
+  separate alpha plane not in feedback layout.
+- StorageElement: backdrop_capture_compute_tile_lph, texture slot 1,
+  RGB10A82PXR10, case Absent, backing Texture. Split storage writes
+  need a genuine representation and ordered synchronization rather
+  than pretending that a sampled element is writable.
+
+Keep candidate installed for further testing. Next address these two
+classes of missing rendering operations, then extended sleep/wake,
+app transitions and mixed interaction, and profile frame transfer.
+No guest shader binaries or private screenshots are committed.
