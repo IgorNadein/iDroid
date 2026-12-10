@@ -174,3 +174,17 @@ qualifies actual linear pitches and image allocation ranges, checks
 zero copies and zero live texture/descriptor gauges after retirement.
 A SKIPPED result is not a pass of the surface gate. Imports, copied
 plane images and actual guest IOSurface memory are not qualified here.
+
+### Copied surface and backing-buffer coherence
+
+With the same four staged AIR fixtures, run both surface modes:
+
+    ./runtime-test split_storage_surface_ --nocapture --test-threads=1
+
+Require two passing tests, with both float and half cases in each
+reporting matching raw planes, guards, and GPU alias snapshot and
+update. The copied case uses non-native pitches and checks row padding,
+writeback before a blit that reads the backing buffer, and reloading
+the planes after a GPU buffer write. In-place remains zero-copy.
+Do not count a skipped case as a pass. Mixed and imported images
+are still outside this qualification.

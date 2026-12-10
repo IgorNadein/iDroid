@@ -868,3 +868,66 @@ marks only the named texture written. In-place pairs share the same
 buffer id; copied/mixed pairs need a separate exact-span writeback
 contract. Render-target/write combinations and write-only creation
 also remain gated. No APK updated or driver installed; ADB unavailable.
+
+### CP2: copied XR10 surface storage integration gate
+
+The native compute encoder now names the separately backed alpha
+texture as written along with its parent after a specialized paired
+storage dispatch. Overs::before already visits both planes; the new
+compute-only expansion of the written resource iterator makes both
+images owe their copy back through the normal Overs machinery.
+Blit and render bookkeeping is not changed: a blit of the XR10
+texture's bytes still writes the colour words alone.
+
+Test-only surface creation now qualifies both in-place and both-copied
+pairs. The preflight checks both physical plans, the logical buffer
+layout and either the full in-place memory requirement or the copied
+pitched byte span, before binding either image. Copied pitches must
+also be representable in VkBufferImageCopy::bufferRowLength. Both
+spans must be disjoint and within the buffer. A pair with one in-place
+and one copied image is deliberately refused in either direction until
+its precise alias ranges and hazards are qualified; imported memory,
+Managed copies and non-ShaderRead|ShaderWrite usage remain refused.
+Public creation is unchanged.
+
+The shared surface regression now has two entry points:
+split_storage_surface_in_place_compute and
+split_storage_surface_copied_compute. The latter uses actual
+driver-nonnative pitches for both planes, not a driver identity switch
+or a fake GPU copy. On SM-S918B the pitches are 260/68 bytes
+(compared with 256/64 in place). Both modes check float4 and half4,
+partial writes preserving untouched texels, full writes, host writes,
+exact RGB words and alpha bytes, sampled reads and guard bytes.
+For copied surfaces, every row's padding is checked as well. In
+one command buffer, compute writes both planes, a blit snapshots the
+original buffer (requiring both copies back), a second blit changes
+the alpha row, and another compute encoder reads the updated pair
+(requiring the stale copies in). The snapshot and final bytes are
+checked independently. Both modes retain the overlap, out-of-range,
+and mixed-layout refusal tests and zero retired texture/index gauges.
+The exercised workload records 15 dispatches and 34 tracked image
+copies in the copied case, 15 dispatches and no image copies in place.
+
+A negative control binary temporarily omitted the compute alpha
+writeback expansion: on Turnip 26.3.2 the copied case failed at the
+first partial-write alpha texel (191, expected 0), while the in-place
+case passed. The source change was restored before the final build.
+Final v3: 6/6 invocations of both surface tests on each of Turnip
+26.0.6 and 26.3.2 (24 test executions in total), with Khronos validation
+active, synchronization validation requested and no UBWC override.
+The full seven-test split_storage_gpu group passed on 26.3.2, and
+both ordered rendering regressions passed on both versions. ARM64
+test and non-test library builds passed. Logs: copied-surface-logs.
+The older driver's independent intermittent transfer failure remains
+open, despite these passing workloads.
+
+The remaining IOSurface gate includes mixed pairs and actual guest
+memory ownership. The new Turnip advertises external-memory dma-buf
+and foreign-queue-family support, but not VK_EXT_external_memory_host.
+The checked Termux session has no read/write access to the ordinary
+dma heap nodes, and /dev/udmabuf is not visible. No imported allocation
+was tested. The reims-vgpu copied-page path also needs guest/app-UID
+qualification rather than assuming a test-owned Shared buffer is
+equivalent to a live guest surface. ADB has no connected device.
+No driver was installed, no APK updated, no public storage capability
+enabled.
