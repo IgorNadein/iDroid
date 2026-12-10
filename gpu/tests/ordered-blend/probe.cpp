@@ -87,13 +87,24 @@ Image image(VkFormat format) {
   return im;
 }
 int main(int argc, char** argv) {
-  const bool translated = argc == 4 && std::strcmp(argv[3], "--translated") == 0;
-  if (argc != 3 && !translated) {
-    std::fprintf(stderr, "usage: %s vertex.spv fragment.spv [--translated]\n", argv[0]);
-    return 2;
+  bool translated = false, dynamic = false;
+  if (argc < 3) return 2;
+  for (int i = 3; i < argc; ++i) {
+    if (std::strcmp(argv[i], "--translated") == 0)
+      translated = true;
+    else if (std::strcmp(argv[i], "--dynamic") == 0)
+      dynamic = true;
+    else
+      return 2;
   }
+#if !defined(VK_KHR_dynamic_rendering_local_read)
+  if (dynamic) {
+    std::fprintf(stderr, "Build with Vulkan headers supporting dynamic rendering local read\n");
+    return 77;
+  }
+#endif
   auto app = init<VkApplicationInfo>(VK_STRUCTURE_TYPE_APPLICATION_INFO);
-  app.apiVersion = VK_API_VERSION_1_2;
+  app.apiVersion = dynamic ? VK_API_VERSION_1_3 : VK_API_VERSION_1_2;
   auto ic = init<VkInstanceCreateInfo>(VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO);
   ic.pApplicationInfo = &app;
   VkInstance inst;
@@ -109,7 +120,7 @@ int main(int argc, char** argv) {
   gpu = devices[0];
   VkPhysicalDeviceProperties props;
   vkGetPhysicalDeviceProperties(gpu, &props);
-  std::printf("GPU: %s\n", props.deviceName);
+  std::printf("GPU: %s; backend: %s\n", props.deviceName, dynamic ? "dynamic local read" : "render pass");
   uint32_t en = 0;
   VKCHECK(vkEnumerateDeviceExtensionProperties(gpu, nullptr, &en, nullptr));
   std::vector<VkExtensionProperties> exts(en);
@@ -124,7 +135,32 @@ int main(int argc, char** argv) {
       VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_FEATURES_EXT);
   auto features = init<VkPhysicalDeviceFeatures2>(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2);
   features.pNext = &ordered;
+  std::vector<const char*> enabled{extension};
+#if defined(VK_KHR_dynamic_rendering_local_read)
+  auto local = init<VkPhysicalDeviceDynamicRenderingLocalReadFeaturesKHR>(
+      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_LOCAL_READ_FEATURES_KHR);
+  auto rendering = init<VkPhysicalDeviceDynamicRenderingFeatures>(
+      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES);
+  if (dynamic) {
+    const char* name = VK_KHR_DYNAMIC_RENDERING_LOCAL_READ_EXTENSION_NAME;
+    if (props.apiVersion < VK_API_VERSION_1_3 ||
+        std::none_of(
+            exts.begin(), exts.end(), [&](auto& x) { return std::strcmp(x.extensionName, name) == 0; })) {
+      std::fprintf(stderr, "dynamic local read unavailable\n");
+      return 77;
+    }
+    enabled.push_back(name);
+    ordered.pNext = &local;
+    local.pNext = &rendering;
+  }
+#endif
   vkGetPhysicalDeviceFeatures2(gpu, &features);
+#if defined(VK_KHR_dynamic_rendering_local_read)
+  if (dynamic && (!local.dynamicRenderingLocalRead || !rendering.dynamicRendering)) {
+    std::fprintf(stderr, "dynamic local read feature unavailable\n");
+    return 77;
+  }
+#endif
   if (!ordered.rasterizationOrderColorAttachmentAccess) {
     std::fprintf(stderr, "ordered color access feature unavailable\n");
     return 77;
@@ -147,8 +183,8 @@ int main(int argc, char** argv) {
   dc.pNext = &ordered;
   dc.queueCreateInfoCount = 1;
   dc.pQueueCreateInfos = &qci;
-  dc.enabledExtensionCount = 1;
-  dc.ppEnabledExtensionNames = &extension;
+  dc.enabledExtensionCount = enabled.size();
+  dc.ppEnabledExtensionNames = enabled.data();
   VKCHECK(vkCreateDevice(gpu, &dc, nullptr, &dev));
   VkQueue queue;
   vkGetDeviceQueue(dev, qi, 0, &queue);
@@ -188,8 +224,8 @@ int main(int argc, char** argv) {
   rpci.pSubpasses = &sub;
   rpci.dependencyCount = 1;
   rpci.pDependencies = &dependency;
-  VkRenderPass rp;
-  VKCHECK(vkCreateRenderPass(dev, &rpci, nullptr, &rp));
+  VkRenderPass rp = VK_NULL_HANDLE;
+  if (!dynamic) VKCHECK(vkCreateRenderPass(dev, &rpci, nullptr, &rp));
   auto fci = init<VkFramebufferCreateInfo>(VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO);
   fci.renderPass = rp;
   fci.attachmentCount = 2;
@@ -197,8 +233,8 @@ int main(int argc, char** argv) {
   fci.width = W;
   fci.height = H;
   fci.layers = 1;
-  VkFramebuffer fb;
-  VKCHECK(vkCreateFramebuffer(dev, &fci, nullptr, &fb));
+  VkFramebuffer fb = VK_NULL_HANDLE;
+  if (!dynamic) VKCHECK(vkCreateFramebuffer(dev, &fci, nullptr, &fb));
   VkDescriptorSetLayoutBinding bindings[2]{};
   for (uint32_t i = 0; i < 2; ++i)
     bindings[i] = {i, VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
@@ -239,7 +275,8 @@ int main(int argc, char** argv) {
   VkDescriptorSetLayout empty = VK_NULL_HANDLE;
   std::array<VkDescriptorSetLayout, 4> layouts{};
   if (translated) {
-    auto empty_ci = init<VkDescriptorSetLayoutCreateInfo>(VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO);
+    auto empty_ci =
+        init<VkDescriptorSetLayoutCreateInfo>(VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO);
     VKCHECK(vkCreateDescriptorSetLayout(dev, &empty_ci, nullptr, &empty));
     layouts = {empty, empty, empty, dsl};
     plci.setLayoutCount = layouts.size();
@@ -296,6 +333,14 @@ int main(int argc, char** argv) {
   gp.pColorBlendState = &cb;
   gp.layout = pl;
   gp.renderPass = rp;
+  auto rendering_info = init<VkPipelineRenderingCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO);
+  rendering_info.colorAttachmentCount = formats.size();
+  rendering_info.pColorAttachmentFormats = formats.data();
+  if (dynamic) gp.pNext = &rendering_info;
+  auto begin_rendering =
+      reinterpret_cast<PFN_vkCmdBeginRendering>(vkGetDeviceProcAddr(dev, "vkCmdBeginRendering"));
+  auto end_rendering = reinterpret_cast<PFN_vkCmdEndRendering>(vkGetDeviceProcAddr(dev, "vkCmdEndRendering"));
+  if (dynamic && (!begin_rendering || !end_rendering)) return 77;
   VkPipeline pipeline;
   VKCHECK(vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &gp, nullptr, &pipeline));
   auto bci = init<VkBufferCreateInfo>(VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO);
@@ -345,16 +390,63 @@ int main(int argc, char** argv) {
         bi.renderArea = rect;
         bi.clearValueCount = 2;
         bi.pClearValues = clear;
-        vkCmdBeginRenderPass(cmd, &bi, VK_SUBPASS_CONTENTS_INLINE);
+        if (dynamic) {
+          VkImageMemoryBarrier barriers[2]{};
+          VkRenderingAttachmentInfo attachments[2]{};
+          for (unsigned i = 0; i < 2; ++i) {
+            barriers[i] = init<VkImageMemoryBarrier>(VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER);
+            barriers[i].oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+            barriers[i].newLayout = VK_IMAGE_LAYOUT_GENERAL;
+            barriers[i].srcQueueFamilyIndex = barriers[i].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            barriers[i].dstAccessMask =
+                VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_INPUT_ATTACHMENT_READ_BIT;
+            barriers[i].image = images[i].image;
+            barriers[i].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            attachments[i] = init<VkRenderingAttachmentInfo>(VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO);
+            attachments[i].imageView = views[i];
+            attachments[i].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+            attachments[i].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+            attachments[i].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+            attachments[i].clearValue = clear[i];
+          }
+          vkCmdPipelineBarrier(
+              cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+              VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0,
+              nullptr, 0, nullptr, 2, barriers);
+          auto render = init<VkRenderingInfo>(VK_STRUCTURE_TYPE_RENDERING_INFO);
+          render.renderArea = rect;
+          render.layerCount = 1;
+          render.colorAttachmentCount = 2;
+          render.pColorAttachments = attachments;
+          begin_rendering(cmd, &render);
+        } else
+          vkCmdBeginRenderPass(cmd, &bi, VK_SUBPASS_CONTENTS_INLINE);
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
-        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pl, translated ? 3 : 0, 1, &set, 0, nullptr);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pl, translated ? 3 : 0, 1, &set, 0,
+                                nullptr);
         // Exercise both overlap within one draw and overlap across draws. The
         // ordered-access extension supplies the dependency in rasterization order.
         if (multiple_draws) {
           for (unsigned k = 0; k < layers; ++k) vkCmdDraw(cmd, 3, 1, 0, k);
         } else
           vkCmdDraw(cmd, 3, layers, 0, 0);
-        vkCmdEndRenderPass(cmd);
+        if (dynamic) {
+          end_rendering(cmd);
+          VkImageMemoryBarrier barriers[2]{};
+          for (unsigned i = 0; i < 2; ++i) {
+            barriers[i] = init<VkImageMemoryBarrier>(VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER);
+            barriers[i].oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+            barriers[i].newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+            barriers[i].srcQueueFamilyIndex = barriers[i].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            barriers[i].srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+            barriers[i].dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+            barriers[i].image = images[i].image;
+            barriers[i].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+          }
+          vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                               VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 2, barriers);
+        } else
+          vkCmdEndRenderPass(cmd);
         for (unsigned i = 0; i < 2; ++i) {
           VkBufferImageCopy copy{};
           copy.bufferOffset = i ? N * 4 : 0;
@@ -410,8 +502,8 @@ int main(int argc, char** argv) {
   vkDestroyDescriptorPool(dev, pool, nullptr);
   vkDestroyDescriptorSetLayout(dev, dsl, nullptr);
   if (empty) vkDestroyDescriptorSetLayout(dev, empty, nullptr);
-  vkDestroyFramebuffer(dev, fb, nullptr);
-  vkDestroyRenderPass(dev, rp, nullptr);
+  if (fb) vkDestroyFramebuffer(dev, fb, nullptr);
+  if (rp) vkDestroyRenderPass(dev, rp, nullptr);
   for (auto& im : images) {
     vkDestroyImageView(dev, im.view, nullptr);
     vkDestroyImage(dev, im.image, nullptr);

@@ -108,3 +108,28 @@ pixels per run, max RGB and alpha error zero, zero mismatches.
 This is the actual translated shader executing inside the standalone
 Vulkan render pass, not yet the runtime's guest render encoder or
 a real IOSurface. No Apple artifacts are exported.
+
+## Dynamic rendering local-read regression
+
+The same probe supports `--dynamic`, alone or with `--translated`.
+It requires Vulkan headers exposing VK_KHR_dynamic_rendering_local_read
+(the NDK 29 bundled header is too old). For example, on Kali the
+libvulkan-dev package can be downloaded and extracted into a private
+build directory. Compile with the NDK's aarch64-linux-android33-clang++
+using `-I /path/to/extracted/usr/include`, the existing build.sh
+compiler flags and `-lvulkan`. No system package upgrade is necessary.
+With older headers, the dynamic mode returns skip status 77.
+
+On the phone, using the existing Termux Turnip loader/ICD:
+
+```sh
+./ordered-blend-probe translated.vert.spv ordered-translated.frag.spv --translated --dynamic
+./ordered-blend-probe ordered.vert.spv ordered.frag.spv --dynamic
+```
+
+Both modes passed 32 cases, 8192 pixels each, max RGB and alpha
+code error zero. This proves the isolated dynamic-rendering path on
+this GPU, not the full runtime's descriptor and layout transitions.
+
+Reference:
+https://docs.vulkan.org/refpages/latest/refpages/source/VK_KHR_dynamic_rendering_local_read.html

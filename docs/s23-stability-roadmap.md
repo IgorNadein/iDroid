@@ -222,3 +222,39 @@ wired into the existing render-pass backend, not yet selected for Turnip's
 dynamic rendering path. Actual IOSurface rendering and frame rate are not
 verified; keep baseline APK installed. Full Android build and runtime
 smoke pending. The previously documented source-audit debt remains.
+
+### Ordered blending phase 4: dynamic local read
+
+Turnip on the S23 Ultra reports both rasterization-order attachment
+access and dynamic rendering local read. The independent probe now
+also runs the actual translated fragment with dynamic rendering,
+preserving identity input attachment indices and the GENERAL layout.
+Both translated and GLSL control variants passed 32 cases / 8192
+pixels each with zero RGB or alpha code error on the phone.
+
+The runtime enables local read only when the device reports the
+extension and feature alongside ordered color access and feedback-loop
+support. Only the exact supported single-sample split-plane
+destination-over blend requests local input slots. Ordinary pipelines
+keep their existing path. The encoder validates the selected physical
+views, transitions layouts outside rendering, resumes with loads,
+binds an immutable descriptor set for the selected views, and restores
+layouts when leaving the mode. Repeated draws using the same slots
+do not interrupt rendering. Aliased attachment images, known sampled
+reads of the same target, GPU-generated commands with local reads,
+and a required interruption during visibility counting are refused
+rather than recording unsupported work.
+
+Targeted regressions: 43 device-floor, 5 feature-enable and 8
+extended-target tests passed. Compiler semantics 2425 -> 2426,
+runtime cache 2597 -> 2598. A current Vulkan header package was
+extracted into an isolated build directory for the standalone probe;
+no system package installation was required.
+
+The standalone dynamic test is not a full runtime IOSurface test.
+Mixed ordinary/ordered draws, transitions from sampled feedback,
+actual shared-surface bytes, and on-device runtime behavior still
+require an integration regression before installing the candidate.
+Do not infer compositor stability or FPS from the isolated probe.
+The earlier architecture-audit debt and other refused shader
+operations remain open. Keep the existing working APK installed.
