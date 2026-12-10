@@ -46,7 +46,7 @@ index 638cbd9eeb0cd19b3c9f8e8156009d7247fe6a54..b59e0baf58173a9a7c21df85ee0b5e31
                      stamped.saturating_sub(last.host()) >= times::CALIBRATION_PERIOD
                  })
 diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
-index cc3ef217f452a6231bc22eb9ac84eece2722c4b7..2923a8a256fd8ca8d888cf8625b54a883a8086f3 100644
+index cc3ef217f452a6231bc22eb9ac84eece2722c4b7..88c4ac700aaeabbe78762ee24c2d06fba7e77afc 100644
 --- a/crates/metal2vulkan-runtime/src/device.rs
 +++ b/crates/metal2vulkan-runtime/src/device.rs
 @@ -266,16 +266,22 @@ pub(crate) struct Core {
@@ -96,8 +96,11 @@ index cc3ef217f452a6231bc22eb9ac84eece2722c4b7..2923a8a256fd8ca8d888cf8625b54a88
          if enabled(ash::khr::vertex_attribute_divisor::NAME)
              || enabled(ash::ext::vertex_attribute_divisor::NAME)
          {
-@@ -821,7 +835,7 @@ impl Device {
+@@ -819,9 +833,10 @@ impl Device {
+         // whether the device's limits hold set 2, the second-plane array.
+         let buffers = translator.profile().binds_kernel_buffers();
          let planes = translator.profile().second_planes();
++        let plane_storage = translator.profile().second_plane_storage();
          // A device without the attachment feedback loop reads a colour attachment at the
          // fragment's own pixel through its input attachment, set 3 (`crate::render_pass`).
 -        let inputs = !capabilities.feedback_loop;
@@ -105,7 +108,16 @@ index cc3ef217f452a6231bc22eb9ac84eece2722c4b7..2923a8a256fd8ca8d888cf8625b54a88
          // SAFETY: the device was made from `raw` with `capabilities.features`, the family is its
          // queues' family, its push limit holds the window, and its limits the second-plane array
          // where `planes`.
-@@ -860,7 +874,10 @@ impl Device {
+@@ -830,7 +845,7 @@ impl Device {
+                 &device,
+                 &capabilities,
+                 &counters,
+-                (window, buffers, planes, inputs),
++                (window, buffers, planes, inputs, plane_storage),
+             )
+         };
+         let (memory_types, done, arrays, (layout, planes_layout, inputs_layout)) = match made {
+@@ -860,7 +875,10 @@ impl Device {
              properties.properties.limits.timestamp_period,
              families[family as usize].timestamp_valid_bits,
          );
@@ -117,7 +129,7 @@ index cc3ef217f452a6231bc22eb9ac84eece2722c4b7..2923a8a256fd8ca8d888cf8625b54a88
          // SAFETY: the device was made from `raw` with `capabilities.extensions`.
          let imports = unsafe {
              Imports::new(
-@@ -941,6 +958,9 @@ impl Device {
+@@ -941,6 +959,9 @@ impl Device {
              arena_budget: crate::arena::budget(&capabilities.memory, max_block_len),
              max_framebuffer: [limits.max_framebuffer_width, limits.max_framebuffer_height],
          };
@@ -127,7 +139,7 @@ index cc3ef217f452a6231bc22eb9ac84eece2722c4b7..2923a8a256fd8ca8d888cf8625b54a88
          let resolve_modes = ResolveModes {
              depth: vulkan12.supported_depth_resolve_modes,
              stencil: vulkan12.supported_stencil_resolve_modes,
-@@ -978,10 +998,13 @@ impl Device {
+@@ -978,10 +999,13 @@ impl Device {
              coherence: crate::coherence::Coherence::of(&capabilities.memory, memory_types, atom),
              device_local,
              unified_memory,
@@ -141,7 +153,25 @@ index cc3ef217f452a6231bc22eb9ac84eece2722c4b7..2923a8a256fd8ca8d888cf8625b54a88
              render_passes,
              fault,
              mesh,
-@@ -2031,6 +2054,14 @@ impl Core {
+@@ -1794,7 +1818,7 @@ unsafe fn objects(
+     device: &ash::Device,
+     capabilities: &floor::Capabilities,
+     counters: &Counters,
+-    (window, buffers, planes, inputs): (u32, bool, bool, bool),
++    (window, buffers, planes, inputs, plane_storage): (u32, bool, bool, bool, bool),
+ ) -> Result<(floor::MemoryTypes, Done, Arrays, Layouts), Error> {
+     // SAFETY: the caller's contract.
+     let memory_types =
+@@ -1802,7 +1826,7 @@ unsafe fn objects(
+     // SAFETY: the device is live.
+     let made = unsafe { Done::new(device) }.and_then(|mut done| {
+         // SAFETY: the device is live, with the floor's features.
+-        let arrays = match unsafe { Arrays::new(device, counters, (buffers, planes, inputs)) } {
++        let arrays = match unsafe { Arrays::new(device, counters, (buffers, planes, inputs, plane_storage)) } {
+             Ok(arrays) => arrays,
+             Err(error) => {
+                 // SAFETY: the completion objects are unused.
+@@ -2031,6 +2055,14 @@ impl Core {
          self.unified_memory
      }
  
@@ -1488,7 +1518,7 @@ index 2d286c1820a8912805071ac43faca0bba86f0892..0f4461c06c98f6a53fc6465f9b092380
 +    assert!(pipe.graphics.color_attachments[2].is_some());
 +}
 diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
-index d7e51033c8ddd41330ad71dea4641ce2750312bc..bf2395310c9cbf6ac3329967b63b255c8c5c08f5 100644
+index d7e51033c8ddd41330ad71dea4641ce2750312bc..3cde6573d26cc2ebde7c16977373f4d66a2b3000 100644
 --- a/crates/metal2vulkan/src/cache/mod.rs
 +++ b/crates/metal2vulkan/src/cache/mod.rs
 @@ -60,7 +60,7 @@ mod tests;
@@ -1505,7 +1535,7 @@ index d7e51033c8ddd41330ad71dea4641ce2750312bc..bf2395310c9cbf6ac3329967b63b255c
  /// behaviour and also bumps this version. The commit that bumps it says what changed; this comment
  /// keeps no history.
 -pub const RUNTIME_VERSION: u32 = 2595;
-+pub const RUNTIME_VERSION: u32 = 2599;
++pub const RUNTIME_VERSION: u32 = 2600;
  
  /// Writes a digest as lowercase hex.
  pub(crate) fn write_hex(f: &mut fmt::Formatter<'_>, name: &str, hash: &Hash256) -> fmt::Result {
@@ -2828,3 +2858,322 @@ index b0442871f8940bf56406a778f6d67c915886fa72..ecb4aa5f818ada60dd6dfc268407e910
          _ => None,
      })
  }
+diff --git a/crates/metal2vulkan-runtime/src/arrays.rs b/crates/metal2vulkan-runtime/src/arrays.rs
+index b23a0e640c875ff7914dfe6d0874d691b7986fc5..77899f09132f2d6a4de5ab73a392d80b88bf2a42 100644
+--- a/crates/metal2vulkan-runtime/src/arrays.rs
++++ b/crates/metal2vulkan-runtime/src/arrays.rs
+@@ -347,6 +347,8 @@ pub(crate) struct Arrays {
+     /// Set 2's layout, the second-plane array's, where the device's limits hold it
+     /// (`DeviceProfile::second_planes`).
+     planes_layout: Option<vk::DescriptorSetLayout>,
++    /// Set 2 also has a storage-image bank for its second planes.
++    plane_storage: bool,
+     /// Set 3's layout, the input attachments' ([`with_inputs_layout`]), and the layout of set 2 in
+     /// a pipeline that reads it: set 2's where the device holds it, else an empty one. Made on a
+     /// device without the attachment feedback loop (`crate::render_pass`), which reads a colour
+@@ -382,11 +384,11 @@ impl Arrays {
+     pub(crate) unsafe fn new(
+         device: &ash::Device,
+         counters: &Counters,
+-        (buffers, planes, inputs): (bool, bool, bool),
++        (buffers, planes, inputs, plane_storage): (bool, bool, bool, bool),
+     ) -> Result<Arrays, Error> {
+         let mut made = Made::default();
+         // SAFETY: the caller's contract; what was made is destroyed where a later step fails.
+-        let arrays = unsafe { made.make(device, counters, (buffers, planes, inputs)) };
++        let arrays = unsafe { made.make(device, counters, (buffers, planes, inputs, plane_storage)) };
+         if arrays.is_err() {
+             // SAFETY: nothing else holds what was made.
+             unsafe { made.destroy(device, counters) };
+@@ -433,6 +435,11 @@ impl Arrays {
+         self.inputs.map(|[inputs, _]| inputs)
+     }
+ 
++    /// Whether the actual second-plane layout also holds storage images.
++    pub(crate) fn plane_storage(&self) -> bool {
++        self.plane_storage
++    }
++
+     /// Set 2, where a texture with a second plane has made it.
+     pub(crate) fn plane_set(&self) -> Option<vk::DescriptorSet> {
+         lock(&self.planes).map(|(_, set)| set)
+@@ -459,7 +466,7 @@ impl Arrays {
+             return Ok(Some(set));
+         }
+         // SAFETY: the caller's contract; the layout is the device's.
+-        let (pool, set) = unsafe { make_plane_set(device, layout) }?;
++        let (pool, set) = unsafe { make_plane_set(device, layout, self.plane_storage()) }?;
+         counters.rise(Gauge::SecondPlaneSets);
+         *planes = Some((pool, set));
+         Ok(Some(set))
+@@ -699,7 +706,14 @@ impl Arrays {
+     unsafe fn null_plane(&self, device: &ash::Device, index: u32) {
+         if let Some(set) = self.plane_set() {
+             // SAFETY: the caller's contract; the set is the device's.
+-            unsafe { write_plane(device, set, index, NULL_PLANE) };
++            unsafe {
++                write_plane(device, set, index, NULL_PLANE);
++                if self.plane_storage {
++                    let info = [vk::DescriptorImageInfo::default().image_layout(vk::ImageLayout::GENERAL)];
++                    let update = write(set, 1, vk::DescriptorType::STORAGE_IMAGE, &info).dst_array_element(index);
++                    device.update_descriptor_sets(&[update], &[]);
++                }
++            };
+         }
+     }
+ 
+@@ -1118,7 +1132,7 @@ impl Made {
+         &mut self,
+         device: &ash::Device,
+         counters: &Counters,
+-        (buffers, planes, inputs): (bool, bool, bool),
++        (buffers, planes, inputs, plane_storage): (bool, bool, bool, bool),
+     ) -> Result<Arrays, Error> {
+         let bindings = buffer_bindings();
+         let first = vk::DescriptorSetLayoutCreateInfo::default().bindings(if buffers {
+@@ -1145,17 +1159,27 @@ impl Made {
+         self.layout = Some(layout);
+         // Set 2's layout where the device's limits hold the array and the device answers the
+         // layout supported; none otherwise, and the runtime makes no texture with a second plane.
++        let mut storage_made = false;
+         if planes {
+-            // SAFETY: the device is live, with the sampled-image update-after-bind feature (the
+-            // floor's).
+-            self.planes_layout = unsafe {
+-                with_planes_layout(|info| match supported(device, info, SECOND_PLANE_SET) {
+-                    Ok(()) => (device.create_descriptor_set_layout(info, None))
++            // SAFETY: the device is live, with the update-after-bind features
++            // and descriptor limits for the layout passed by the caller.
++            let make_planes = |storage| unsafe {
++                with_planes_layout(storage, |info| match supported(device, info, SECOND_PLANE_SET) {
++                    Ok(()) => device.create_descriptor_set_layout(info, None)
+                         .map(Some)
+                         .map_err(Error::vulkan("vkCreateDescriptorSetLayout")),
+                     Err(_) => Ok(None),
+                 })
+-            }?;
++            };
++            // A combined layout query can fail even when the limits fit.
++            // Retain the sampled-only layout on that device.
++            if plane_storage {
++                self.planes_layout = make_planes(true)?;
++                storage_made = self.planes_layout.is_some();
++            }
++            if self.planes_layout.is_none() {
++                self.planes_layout = make_planes(false)?;
++            }
+         }
+         // Set 3's layout and, where the device made no set 2 layout, an empty one for set 2.
+         if inputs {
+@@ -1254,6 +1278,7 @@ impl Made {
+             pool,
+             set,
+             planes_layout: self.planes_layout,
++            plane_storage: storage_made,
+             inputs: self.inputs,
+             planes: Mutex::new(None),
+             plain,
+@@ -1362,21 +1387,30 @@ pub(crate) unsafe fn supported(
+ 
+ /// Runs `f` with set 2's layout, the second-plane array's: binding 0, [`TEXTURES`] sampled images
+ /// at every stage, partially bound and updated after bind, also while work that uses the set is
+-/// pending, as set 1's arrays are.
+-pub(crate) fn with_planes_layout<R>(f: impl FnOnce(&vk::DescriptorSetLayoutCreateInfo) -> R) -> R {
+-    let bindings = [vk::DescriptorSetLayoutBinding::default()
+-        .binding(0)
+-        .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+-        .descriptor_count(TEXTURES)
+-        .stage_flags(vk::ShaderStageFlags::ALL)];
++/// pending, as set 1's arrays are. Where `storage`, binding 1 holds the
++/// same number of storage images for future split-plane shader writes.
++pub(crate) fn with_planes_layout<R>(storage: bool, f: impl FnOnce(&vk::DescriptorSetLayoutCreateInfo) -> R) -> R {
++    let bindings = [
++        vk::DescriptorSetLayoutBinding::default()
++            .binding(0)
++            .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
++            .descriptor_count(TEXTURES)
++            .stage_flags(vk::ShaderStageFlags::ALL),
++        vk::DescriptorSetLayoutBinding::default()
++            .binding(1)
++            .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
++            .descriptor_count(TEXTURES)
++            .stage_flags(vk::ShaderStageFlags::ALL),
++    ];
+     let flags = [vk::DescriptorBindingFlags::PARTIALLY_BOUND
+         | vk::DescriptorBindingFlags::UPDATE_AFTER_BIND
+-        | vk::DescriptorBindingFlags::UPDATE_UNUSED_WHILE_PENDING];
++        | vk::DescriptorBindingFlags::UPDATE_UNUSED_WHILE_PENDING; 2];
++    let count = if storage { 2 } else { 1 };
+     let mut binding_flags =
+-        vk::DescriptorSetLayoutBindingFlagsCreateInfo::default().binding_flags(&flags);
++        vk::DescriptorSetLayoutBindingFlagsCreateInfo::default().binding_flags(&flags[..count]);
+     let info = vk::DescriptorSetLayoutCreateInfo::default()
+         .flags(vk::DescriptorSetLayoutCreateFlags::UPDATE_AFTER_BIND_POOL)
+-        .bindings(&bindings)
++        .bindings(&bindings[..count])
+         .push_next(&mut binding_flags);
+     f(&info)
+ }
+@@ -1405,7 +1439,7 @@ pub(crate) fn with_inputs_layout<R>(f: impl FnOnce(&vk::DescriptorSetLayoutCreat
+ }
+ 
+ /// Set 2's pool and its one set, of `layout` ([`with_planes_layout`]), every element written a
+-/// null descriptor.
++/// null descriptor, including the optional storage binding.
+ ///
+ /// Err: [`Error::Vulkan`] where the device makes no pool or set; nothing is left made.
+ ///
+@@ -1415,15 +1449,16 @@ pub(crate) fn with_inputs_layout<R>(f: impl FnOnce(&vk::DescriptorSetLayoutCreat
+ pub(crate) unsafe fn make_plane_set(
+     device: &ash::Device,
+     layout: vk::DescriptorSetLayout,
++    storage: bool,
+ ) -> Result<(vk::DescriptorPool, vk::DescriptorSet), Error> {
+-    let sizes = [vk::DescriptorPoolSize {
+-        ty: vk::DescriptorType::SAMPLED_IMAGE,
+-        descriptor_count: TEXTURES,
+-    }];
++    let sizes = [
++        vk::DescriptorPoolSize { ty: vk::DescriptorType::SAMPLED_IMAGE, descriptor_count: TEXTURES },
++        vk::DescriptorPoolSize { ty: vk::DescriptorType::STORAGE_IMAGE, descriptor_count: TEXTURES },
++    ];
+     let info = vk::DescriptorPoolCreateInfo::default()
+         .flags(vk::DescriptorPoolCreateFlags::UPDATE_AFTER_BIND)
+         .max_sets(1)
+-        .pool_sizes(&sizes);
++        .pool_sizes(&sizes[..if storage { 2 } else { 1 }]);
+     // SAFETY: the device is live.
+     let pool = unsafe { device.create_descriptor_pool(&info, None) }
+         .map_err(Error::vulkan("vkCreateDescriptorPool"))?;
+@@ -1449,7 +1484,13 @@ pub(crate) unsafe fn make_plane_set(
+             .image_layout(NULL_PLANE.1);
+         TEXTURES as usize
+     ];
+-    let writes = [write(set, 0, vk::DescriptorType::SAMPLED_IMAGE, &nulls)];
++    let storage_nulls = if storage {
++        vec![vk::DescriptorImageInfo::default().image_layout(vk::ImageLayout::GENERAL); TEXTURES as usize]
++    } else { Vec::new() };
++    let mut writes = vec![write(set, 0, vk::DescriptorType::SAMPLED_IMAGE, &nulls)];
++    if storage {
++        writes.push(write(set, 1, vk::DescriptorType::STORAGE_IMAGE, &storage_nulls));
++    }
+     // SAFETY: the set is new and no command buffer uses it; a null image view is a null
+     // descriptor under `nullDescriptor`.
+     unsafe { device.update_descriptor_sets(&writes, &[]) };
+diff --git a/crates/metal2vulkan-runtime/src/tests/arrays.rs b/crates/metal2vulkan-runtime/src/tests/arrays.rs
+index ecc34d18a14bea646f2938679f31ec18086e1222..504c2aebcd3444146a7f563712f1ed9581e715c7 100644
+--- a/crates/metal2vulkan-runtime/src/tests/arrays.rs
++++ b/crates/metal2vulkan-runtime/src/tests/arrays.rs
+@@ -227,7 +227,7 @@ mod on_device {
+             .unwrap_or_else(|error| panic!("{name}: {error}"));
+             println!("floor: {name}: set layouts 0 and 1 supported");
+             if device.core().translator.profile().second_planes() {
+-                with_planes_layout(|info| {
++                with_planes_layout(device.core().arrays.plane_storage(), |info| {
+                     // SAFETY: the device is live, with the floor's features.
+                     unsafe { supported(raw, info, 2) }
+                 })
+@@ -273,7 +273,7 @@ mod on_device {
+             let buffers = core.translator.profile().binds_kernel_buffers();
+             let planes = core.translator.profile().second_planes();
+             let inputs = !core.feedback_loop;
+-            let made = (buffers, planes, inputs);
++            let made = (buffers, planes, inputs, core.arrays.plane_storage());
+             let second = unsafe { Arrays::new(&core.device, &counters, made) }
+                 .unwrap_or_else(|error| panic!("{name}: a second set 1: {error}"));
+             let micros = start.elapsed().as_micros();
+@@ -310,6 +310,12 @@ mod on_device {
+                 continue;
+             }
+             assert!(core.planes_layout.is_some(), "{name}");
++            if core.arrays.plane_storage() {
++                assert!(core.translator.profile().second_plane_storage(), "{name}");
++                println!("{name}: optional second-plane storage bank enabled");
++            } else {
++                println!("{name}: sampled-only second-plane bank");
++            }
+             let counters = device.counters();
+             assert_eq!(counters.gauges().two_plane_textures, 0, "{name}");
+             assert_eq!(counters.gauges().second_plane_sets, 0, "{name}");
+@@ -381,7 +387,7 @@ mod on_device {
+             for run in grown.iter_mut() {
+                 let before = memory_in_use(&instance, physical.raw());
+                 // SAFETY: the device is live, with `nullDescriptor`, and the layout is its set 2's.
+-                let (pool, _) = unsafe { make_plane_set(&core.device, layout) }
++                let (pool, _) = unsafe { make_plane_set(&core.device, layout, core.arrays.plane_storage()) }
+                     .unwrap_or_else(|error| panic!("{name}: set 2: {error}"));
+                 let after = memory_in_use(&instance, physical.raw());
+                 // SAFETY: nothing used the set; destroying the pool frees it.
+diff --git a/crates/metal2vulkan/src/device/profile.rs b/crates/metal2vulkan/src/device/profile.rs
+index 838a8c8dd1ad77731a35b5854613656691745334..94acab711a9084b27dfa245f2782ff0581b5a8c2 100644
+--- a/crates/metal2vulkan/src/device/profile.rs
++++ b/crates/metal2vulkan/src/device/profile.rs
+@@ -210,6 +210,27 @@ impl DeviceProfile {
+         })
+     }
+ 
++    /// Whether a second-plane storage-image array can coexist with the
++    /// existing sampled plane and identity arrays. This is only the
++    /// descriptor capacity; texture creation must independently prove both
++    /// formats' storage and combined image usage support.
++    pub fn second_plane_storage(&self) -> bool {
++        use crate::pipeline::link::{
++            IDENTITY_SAMPLER_DESCRIPTORS as SAMPLERS, IDENTITY_STORAGE_IMAGES,
++            IDENTITY_TEXTURES, SECOND_PLANE_SAMPLED_IMAGES as SAMPLED,
++        };
++        let l = &self.fields.limits;
++        let storage = IDENTITY_STORAGE_IMAGES + IDENTITY_TEXTURES;
++        let resources = (SAMPLED + storage).saturating_add(l.max_color_attachments);
++        self.second_planes()
++            && self.fields.enabled.features.contains(&VkFeature::DescriptorBindingStorageImageUpdateAfterBind)
++            && self.accesses_without_format(false, true)
++            && l.max_per_stage_descriptor_update_after_bind_storage_images >= storage
++            && l.max_descriptor_set_update_after_bind_storage_images >= storage
++            && l.max_per_stage_update_after_bind_resources >= resources
++            && l.max_update_after_bind_descriptors_in_all_pools >= SAMPLED + storage + SAMPLERS
++    }
++
+     /// The alignment at which a binder starts a buffer argument's descriptor range in the
+     /// `VkBuffer` it binds: `max(minStorageBufferOffsetAlignment, 16)`. With that buffer's first
+     /// byte at a multiple of 16 in the Metal address space, a descriptor byte is congruent to its
+diff --git a/crates/metal2vulkan/src/device/tests/profile.rs b/crates/metal2vulkan/src/device/tests/profile.rs
+index aa6f843b660ada372007f60ca9554ae2167ee0bf..a7e05d96936552f23fadd46e4c3029a03c4c525e 100644
+--- a/crates/metal2vulkan/src/device/tests/profile.rs
++++ b/crates/metal2vulkan/src/device/tests/profile.rs
+@@ -647,3 +647,36 @@ fn from_queries_half_rounding_follows_the_queries_alone() {
+         );
+     }
+ }
++
++
++#[test]
++fn second_plane_storage_budget_does_not_change_sampled_plane_floor() {
++    use crate::pipeline::link::{
++        IDENTITY_SAMPLER_DESCRIPTORS as SAMPLERS, IDENTITY_STORAGE_IMAGES as STORAGE,
++        IDENTITY_TEXTURES as EXTRA, SECOND_PLANE_SAMPLED_IMAGES as SAMPLED,
++    };
++    let mut p = device("lavapipe").profile().clone();
++    p.edit(|f| {
++        let l = &mut f.limits;
++        l.max_per_stage_descriptor_update_after_bind_sampled_images = SAMPLED;
++        l.max_descriptor_set_update_after_bind_sampled_images = SAMPLED;
++        l.max_per_stage_descriptor_update_after_bind_storage_images = STORAGE + EXTRA;
++        l.max_descriptor_set_update_after_bind_storage_images = STORAGE + EXTRA;
++        l.max_per_stage_update_after_bind_resources = SAMPLED + STORAGE + EXTRA + l.max_color_attachments;
++        l.max_update_after_bind_descriptors_in_all_pools = SAMPLED + STORAGE + EXTRA + SAMPLERS;
++    });
++    assert!(p.second_planes());
++    assert!(p.second_plane_storage());
++    for missing in 0..5 {
++        let mut below = p.clone();
++        below.edit(|f| match missing {
++            0 => f.limits.max_per_stage_descriptor_update_after_bind_storage_images -= 1,
++            1 => f.limits.max_descriptor_set_update_after_bind_storage_images -= 1,
++            2 => f.limits.max_per_stage_update_after_bind_resources -= 1,
++            3 => f.limits.max_update_after_bind_descriptors_in_all_pools -= 1,
++            _ => { f.enabled.features.remove(&VkFeature::DescriptorBindingStorageImageUpdateAfterBind); }
++        });
++        assert!(below.second_planes(), "sampled planes unaffected: {missing}");
++        assert!(!below.second_plane_storage(), "insufficient storage budget: {missing}");
++    }
++}

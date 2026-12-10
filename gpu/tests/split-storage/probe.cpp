@@ -1,0 +1,311 @@
+// Independent split XR10 compute-write test. No guest data or Metal binaries.
+#include <vulkan/vulkan.h>
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <fstream>
+#include <vector>
+
+#define VK(expr)                                       \
+  do {                                                 \
+    VkResult r = (expr);                               \
+    if (r != VK_SUCCESS) {                             \
+      std::fprintf(stderr, "%s: %d\n", #expr, int(r)); \
+      std::exit(1);                                    \
+    }                                                  \
+  } while (0)
+template <class T>
+T init(VkStructureType type) {
+  T out{};
+  out.sType = type;
+  return out;
+}
+constexpr uint32_t W = 32, H = 16, N = W * H;
+VkPhysicalDevice gpu;
+VkDevice dev;
+uint32_t memory_type(uint32_t bits, VkMemoryPropertyFlags flags) {
+  VkPhysicalDeviceMemoryProperties p;
+  vkGetPhysicalDeviceMemoryProperties(gpu, &p);
+  for (uint32_t i = 0; i < p.memoryTypeCount; ++i)
+    if ((bits & (1u << i)) && (p.memoryTypes[i].propertyFlags & flags) == flags) return i;
+  std::fprintf(stderr, "no suitable memory type\n");
+  std::exit(1);
+}
+struct Image {
+  VkImage image;
+  VkDeviceMemory memory;
+  VkImageView view;
+};
+constexpr VkFormat formats[2] = {VK_FORMAT_A2R10G10B10_UNORM_PACK32, VK_FORMAT_R8_UNORM};
+constexpr VkImageUsageFlags base = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+                                   VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+bool supports(VkFormat format, VkImageTiling tiling, VkImageUsageFlags usage) {
+  auto p3 = init<VkFormatProperties3>(VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_3);
+  auto p2 = init<VkFormatProperties2>(VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2);
+  p2.pNext = &p3;
+  vkGetPhysicalDeviceFormatProperties2(gpu, format, &p2);
+  auto bits = tiling == VK_IMAGE_TILING_LINEAR ? p3.linearTilingFeatures : p3.optimalTilingFeatures;
+  auto required =
+      VK_FORMAT_FEATURE_2_STORAGE_IMAGE_BIT | VK_FORMAT_FEATURE_2_STORAGE_WRITE_WITHOUT_FORMAT_BIT;
+  if ((bits & required) != required) return false;
+  VkImageFormatProperties p{};
+  return vkGetPhysicalDeviceImageFormatProperties(gpu, format, VK_IMAGE_TYPE_2D, tiling, usage, 0, &p) ==
+             VK_SUCCESS &&
+         p.maxExtent.width >= W && p.maxExtent.height >= H && (p.sampleCounts & VK_SAMPLE_COUNT_1_BIT);
+}
+Image make_image(VkFormat format, VkImageTiling tiling, VkImageUsageFlags usage) {
+  auto ci = init<VkImageCreateInfo>(VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO);
+  ci.imageType = VK_IMAGE_TYPE_2D;
+  ci.format = format;
+  ci.extent = {W, H, 1};
+  ci.mipLevels = ci.arrayLayers = 1;
+  ci.samples = VK_SAMPLE_COUNT_1_BIT;
+  ci.tiling = tiling;
+  ci.usage = usage;
+  ci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+  Image im{};
+  VK(vkCreateImage(dev, &ci, nullptr, &im.image));
+  VkMemoryRequirements req;
+  vkGetImageMemoryRequirements(dev, im.image, &req);
+  auto ai = init<VkMemoryAllocateInfo>(VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO);
+  ai.allocationSize = req.size;
+  ai.memoryTypeIndex = memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+  VK(vkAllocateMemory(dev, &ai, nullptr, &im.memory));
+  VK(vkBindImageMemory(dev, im.image, im.memory, 0));
+  auto vi = init<VkImageViewCreateInfo>(VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO);
+  vi.image = im.image;
+  vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+  vi.format = format;
+  vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+  VK(vkCreateImageView(dev, &vi, nullptr, &im.view));
+  return im;
+}
+int main(int argc, char** argv) {
+  if (argc != 2) return 2;
+  auto app = init<VkApplicationInfo>(VK_STRUCTURE_TYPE_APPLICATION_INFO);
+  app.apiVersion = VK_API_VERSION_1_3;
+  auto ic = init<VkInstanceCreateInfo>(VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO);
+  ic.pApplicationInfo = &app;
+  VkInstance inst;
+  VK(vkCreateInstance(&ic, nullptr, &inst));
+  uint32_t n = 0;
+  VK(vkEnumeratePhysicalDevices(inst, &n, nullptr));
+  if (n != 1) {
+    std::fprintf(stderr, "select one ICD\n");
+    return 2;
+  }
+  VK(vkEnumeratePhysicalDevices(inst, &n, &gpu));
+  VkPhysicalDeviceProperties props;
+  vkGetPhysicalDeviceProperties(gpu, &props);
+  std::printf("GPU: %s\n", props.deviceName);
+  VkPhysicalDeviceFeatures available;
+  vkGetPhysicalDeviceFeatures(gpu, &available);
+  if (props.apiVersion < VK_API_VERSION_1_3 || !available.shaderStorageImageWriteWithoutFormat) return 77;
+  uint32_t qn = 0;
+  vkGetPhysicalDeviceQueueFamilyProperties(gpu, &qn, nullptr);
+  std::vector<VkQueueFamilyProperties> qp(qn);
+  vkGetPhysicalDeviceQueueFamilyProperties(gpu, &qn, qp.data());
+  uint32_t qi = 0;
+  while (qi < qn && !(qp[qi].queueFlags & VK_QUEUE_COMPUTE_BIT)) ++qi;
+  if (qi == qn) return 77;
+  float priority = 1;
+  auto qci = init<VkDeviceQueueCreateInfo>(VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO);
+  qci.queueFamilyIndex = qi;
+  qci.queueCount = 1;
+  qci.pQueuePriorities = &priority;
+  VkPhysicalDeviceFeatures enabled{};
+  enabled.shaderStorageImageWriteWithoutFormat = VK_TRUE;
+  auto dc = init<VkDeviceCreateInfo>(VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO);
+  dc.queueCreateInfoCount = 1;
+  dc.pQueueCreateInfos = &qci;
+  dc.pEnabledFeatures = &enabled;
+  VK(vkCreateDevice(gpu, &dc, nullptr, &dev));
+  VkQueue queue;
+  vkGetDeviceQueue(dev, qi, 0, &queue);
+  std::ifstream f(argv[1], std::ios::binary | std::ios::ate);
+  auto size = f.tellg();
+  if (size <= 0 || size % 4) return 2;
+  std::vector<uint32_t> words(static_cast<size_t>(size) / 4);
+  f.seekg(0);
+  f.read(reinterpret_cast<char*>(words.data()), size);
+  if (!f) return 2;
+  auto sc = init<VkShaderModuleCreateInfo>(VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO);
+  sc.codeSize = words.size() * 4;
+  sc.pCode = words.data();
+  VkShaderModule shader;
+  VK(vkCreateShaderModule(dev, &sc, nullptr, &shader));
+  VkDescriptorSetLayoutBinding bindings[2]{};
+  for (unsigned i = 0; i < 2; ++i) {
+    bindings[i].binding = i;
+    bindings[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+    bindings[i].descriptorCount = 1;
+    bindings[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+  }
+  auto dl = init<VkDescriptorSetLayoutCreateInfo>(VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO);
+  dl.bindingCount = 2;
+  dl.pBindings = bindings;
+  VkDescriptorSetLayout layout;
+  VK(vkCreateDescriptorSetLayout(dev, &dl, nullptr, &layout));
+  auto pl = init<VkPipelineLayoutCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO);
+  pl.setLayoutCount = 1;
+  pl.pSetLayouts = &layout;
+  VkPipelineLayout pipeline_layout;
+  VK(vkCreatePipelineLayout(dev, &pl, nullptr, &pipeline_layout));
+  auto ci = init<VkComputePipelineCreateInfo>(VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO);
+  ci.layout = pipeline_layout;
+  ci.stage = init<VkPipelineShaderStageCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO);
+  ci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+  ci.stage.module = shader;
+  ci.stage.pName = "main";
+  VkPipeline pipeline;
+  VK(vkCreateComputePipelines(dev, VK_NULL_HANDLE, 1, &ci, nullptr, &pipeline));
+  VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 2};
+  auto pc = init<VkDescriptorPoolCreateInfo>(VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO);
+  pc.maxSets = 1;
+  pc.poolSizeCount = 1;
+  pc.pPoolSizes = &ps;
+  VkDescriptorPool pool;
+  VK(vkCreateDescriptorPool(dev, &pc, nullptr, &pool));
+  auto da = init<VkDescriptorSetAllocateInfo>(VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO);
+  da.descriptorPool = pool;
+  da.descriptorSetCount = 1;
+  da.pSetLayouts = &layout;
+  VkDescriptorSet set;
+  VK(vkAllocateDescriptorSets(dev, &da, &set));
+  auto bc = init<VkBufferCreateInfo>(VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO);
+  bc.size = 5 * N;
+  bc.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+  VkBuffer buffer;
+  VK(vkCreateBuffer(dev, &bc, nullptr, &buffer));
+  VkMemoryRequirements req;
+  vkGetBufferMemoryRequirements(dev, buffer, &req);
+  auto ma = init<VkMemoryAllocateInfo>(VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO);
+  ma.allocationSize = req.size;
+  ma.memoryTypeIndex = memory_type(
+      req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+  VkDeviceMemory memory;
+  VK(vkAllocateMemory(dev, &ma, nullptr, &memory));
+  VK(vkBindBufferMemory(dev, buffer, memory, 0));
+  void* mapped;
+  VK(vkMapMemory(dev, memory, 0, VK_WHOLE_SIZE, 0, &mapped));
+  auto cp = init<VkCommandPoolCreateInfo>(VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO);
+  cp.queueFamilyIndex = qi;
+  cp.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+  VkCommandPool commands;
+  VK(vkCreateCommandPool(dev, &cp, nullptr, &commands));
+  auto ca = init<VkCommandBufferAllocateInfo>(VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO);
+  ca.commandPool = commands;
+  ca.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+  ca.commandBufferCount = 1;
+  VkCommandBuffer cmd;
+  VK(vkAllocateCommandBuffers(dev, &ca, &cmd));
+  unsigned tested = 0, bad = 0;
+  for (auto tiling : {VK_IMAGE_TILING_OPTIMAL, VK_IMAGE_TILING_LINEAR}) {
+    for (auto usage :
+         {base, base | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT}) {
+      bool support[2] = {supports(formats[0], tiling, usage), supports(formats[1], tiling, usage)};
+      std::printf("%s %s: RGB storage %s; alpha storage %s\n",
+                  tiling == VK_IMAGE_TILING_OPTIMAL ? "optimal" : "linear",
+                  usage == base ? "compute" : "compute+render", support[0] ? "yes" : "no",
+                  support[1] ? "yes" : "no");
+      if (!support[0] || !support[1]) continue;
+      Image images[2] = {make_image(formats[0], tiling, usage), make_image(formats[1], tiling, usage)};
+      VkDescriptorImageInfo infos[2]{};
+      VkWriteDescriptorSet writes[2]{};
+      for (unsigned i = 0; i < 2; ++i) {
+        infos[i].imageView = images[i].view;
+        infos[i].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+        writes[i] = init<VkWriteDescriptorSet>(VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET);
+        writes[i].dstSet = set;
+        writes[i].dstBinding = i;
+        writes[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+        writes[i].descriptorCount = 1;
+        writes[i].pImageInfo = &infos[i];
+      }
+      vkUpdateDescriptorSets(dev, 2, writes, 0, nullptr);
+      VK(vkResetCommandBuffer(cmd, 0));
+      auto begin = init<VkCommandBufferBeginInfo>(VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO);
+      VK(vkBeginCommandBuffer(cmd, &begin));
+      VkImageMemoryBarrier barriers[2]{};
+      for (unsigned i = 0; i < 2; ++i) {
+        auto& b = barriers[i];
+        b = init<VkImageMemoryBarrier>(VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER);
+        b.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        b.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+        b.dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        b.image = images[i].image;
+        b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+      }
+      vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0,
+                           nullptr, 0, nullptr, 2, barriers);
+      vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+      vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline_layout, 0, 1, &set, 0, nullptr);
+      vkCmdDispatch(cmd, W / 8, H / 8, 1);
+      for (auto& b : barriers) {
+        b.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+        b.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        b.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        b.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+      }
+      vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0,
+                           nullptr, 0, nullptr, 2, barriers);
+      for (unsigned i = 0; i < 2; ++i) {
+        VkBufferImageCopy copy{};
+        copy.bufferOffset = i ? 4 * N : 0;
+        copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        copy.imageExtent = {W, H, 1};
+        vkCmdCopyImageToBuffer(cmd, images[i].image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buffer, 1, &copy);
+      }
+      auto host = init<VkMemoryBarrier>(VK_STRUCTURE_TYPE_MEMORY_BARRIER);
+      host.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+      host.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+      vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &host, 0,
+                           nullptr, 0, nullptr);
+      VK(vkEndCommandBuffer(cmd));
+      auto submit = init<VkSubmitInfo>(VK_STRUCTURE_TYPE_SUBMIT_INFO);
+      submit.commandBufferCount = 1;
+      submit.pCommandBuffers = &cmd;
+      VK(vkQueueSubmit(queue, 1, &submit, VK_NULL_HANDLE));
+      VK(vkQueueWaitIdle(queue));
+      auto* rgb = static_cast<uint32_t*>(mapped);
+      auto* alpha = static_cast<uint8_t*>(mapped) + 4 * N;
+      for (unsigned i = 0; i < N; ++i) {
+        auto code = [](float v) {
+          return unsigned(std::clamp(std::nearbyint(v * 510.f + 384.f), 0.f, 1023.f));
+        };
+        auto v = [](int k) { return float(k) / 128.f; };
+        unsigned expected = (code(v(int(i % 257) - 128)) << 20) | (code(v(int((i * 3) % 257) - 128)) << 10) |
+                            code(v(int((i * 7) % 257) - 128));
+        unsigned a = unsigned(std::clamp(std::nearbyint(v(int(i % 193) - 32) * 255.f), 0.f, 255.f));
+        if (rgb[i] != expected || alpha[i] != a) {
+          if (bad < 5) std::printf("mismatch %u: %08x/%u != %08x/%u\n", i, rgb[i], alpha[i], expected, a);
+          ++bad;
+        }
+      }
+      ++tested;
+      for (auto im : images) {
+        vkDestroyImageView(dev, im.view, nullptr);
+        vkDestroyImage(dev, im.image, nullptr);
+        vkFreeMemory(dev, im.memory, nullptr);
+      }
+    }
+  }
+  std::printf("Split storage: %u configurations, %u pixels, %u mismatches\n", tested, tested * N, bad);
+  vkUnmapMemory(dev, memory);
+  vkDestroyCommandPool(dev, commands, nullptr);
+  vkDestroyBuffer(dev, buffer, nullptr);
+  vkFreeMemory(dev, memory, nullptr);
+  vkDestroyDescriptorPool(dev, pool, nullptr);
+  vkDestroyPipeline(dev, pipeline, nullptr);
+  vkDestroyPipelineLayout(dev, pipeline_layout, nullptr);
+  vkDestroyDescriptorSetLayout(dev, layout, nullptr);
+  vkDestroyShaderModule(dev, shader, nullptr);
+  vkDestroyDevice(dev, nullptr);
+  vkDestroyInstance(inst, nullptr);
+  return tested ? (bad ? 1 : 0) : 77;
+}

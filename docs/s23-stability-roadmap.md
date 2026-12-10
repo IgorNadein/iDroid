@@ -491,3 +491,51 @@ the version-only bump; Android GPU release build and full guest
 regression remain pending. Next address StorageElement for split
 textures with real storage descriptors and encoding, preserving
 explicit refusals until both planes and their synchronization work.
+
+### CP2: split-plane storage phase 1 — hardware and descriptor foundation
+
+The guest StorageElement refusal is not solved by treating the existing
+sampled view as writable. RGB10A82PXR10 is represented by two images,
+A2R10G10B10_UNORM_PACK32 and R8_UNORM. An image write needs a real
+storage view with identity components, and a descriptor naming GENERAL.
+The color format requires the formatless storage path rather than
+the typed Rgb10A2/A2B10G10R10 view.
+
+Added gpu/tests/split-storage, an independent Vulkan compute probe.
+On SM-S918B/Turnip, both formats reported STORAGE_IMAGE and
+STORAGE_WRITE_WITHOUT_FORMAT and supported combined usage. Optimal
+and linear images, each with compute-only and compute+render/input
+attachment usage, executed 512 writes apiece. Readback compared packed
+RGB words (including padding) and alpha bytes against an independent CPU
+reference: 4 configurations, 2048 pixels, zero mismatches. No guest
+binaries are used. This is not a Metal encoding conformance test or an
+external/shared memory test.
+
+Prepare the optional alpha storage descriptor bank as set 2 binding 1,
+65536 descriptors indexed by the existing texture ID. A separate profile
+capacity check requires the extra storage-image limits, total resource
+and pool budgets, and update-after-bind/formatless support. The existing
+sampled-only floor is unchanged. At device creation, the runtime also
+queries the combined layout, falling back to sampled-only if unsupported.
+Set 2's lazily allocated pool and null initialization account for both
+bindings; vacating an index clears the optional storage descriptor too.
+The shader and texture-placement paths do not yet populate or consume
+this binding. Do not treat capacity as proof of texture storage support.
+
+Host budget regression passed at exact limits and just below each of
+four limits, and with the required update-after-bind feature removed.
+Android ARM64 test build passed. On S23 Ultra, runtime created the
+optional bank and its lazy set/pool lifetime test passed. Both earlier
+ordered shared-surface tests passed again (256 pixels total, within
+their prior one-code tolerance). Device runs lack Vulkan validation
+layers. Runtime cache version 2599 -> 2600 (version-only bump after
+these tests).
+
+Remaining: optional per-texture storage image plans for both physical
+planes, real identity storage views, index ownership and descriptor
+placement/retirement, AIR lowering of XR storage writes and appropriate
+guards, and explicit synchronization of both planes for subsequent
+sampling/rendering. Test with actual translated kernels, shared and
+private memory, usage combinations including feedback, and handle
+accesses before lifting StorageElement refusals. The installed APK
+is unchanged; accumulate these foundations into the larger CP2 update.

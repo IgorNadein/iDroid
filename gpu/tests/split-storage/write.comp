@@ -1,0 +1,15 @@
+#version 450
+// Deliberately formatless: A2R10G10B10 is not the SPIR-V Rgb10A2
+// typed image's A2B10G10R10 format. Require per-format support.
+layout(local_size_x=8,local_size_y=8) in;
+layout(set=0,binding=0) uniform writeonly image2D rgb;
+layout(set=0,binding=1) uniform writeonly image2D alpha;
+void main(){
+    ivec2 p=ivec2(gl_GlobalInvocationID.xy);
+    uint i=uint(p.y*32+p.x);
+    vec3 v=vec3(int(i%257u)-128,int((i*3u)%257u)-128,int((i*7u)%257u)-128)/128.;
+    float a=float(int(i%193u)-32)/128.;
+    vec3 codes=clamp(roundEven(v*510.+384.),0.,1023.);
+    imageStore(rgb,p,vec4(codes/1023.,0.));
+    imageStore(alpha,p,vec4(clamp(roundEven(a*255.),0.,255.)/255.));
+}
