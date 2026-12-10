@@ -310,6 +310,9 @@ struct Client {
   // A second's command buffers, for the log: how many completed, and the GPU's time for them.
   uint64_t gpu_buffers = 0, gpu_ns = 0, gpu_longest_ns = 0, gpu_first_ns = 0, gpu_last_ns = 0;
   std::map<uint64_t, std::pair<uint64_t, uint64_t>> calls_noted;  // op << 32 | selector -> count, microseconds
+  // Completion records seen during the call-report window, including
+  // those without calibrated GPU timestamps.
+  uint64_t completed_noted = 0, timed_noted = 0;
   std::map<uint32_t, uint64_t> submits_noted;  // -v: a Submit's message type -> count
   std::chrono::steady_clock::time_point calls_since;
   // And what was in the command buffers it posted meanwhile: encoders by kind, draws, bytes.
@@ -1126,8 +1129,13 @@ class Host {
     one.second += micros;
     if (now - c.calls_since < std::chrono::seconds(1)) return;
     std::string all;
-    uint64_t count = 0, sum = 0;
+    uint64_t count = 0, sum = 0, waits = 0, wait_us = 0;
     for (const auto& [key, v] : c.calls_noted) {
+      if ((key >> 32) == gpulink::kMethod &&
+          static_cast<uint32_t>(key) == kRgfxAccelMethodWaitCompletions) {
+        waits += v.first;
+        wait_us += v.second;
+      }
       char text[80];
       snprintf(text, sizeof text, " %u/%#x:%llux%.1fms", static_cast<unsigned>(key >> 32),
                static_cast<unsigned>(key & 0xffffffff), (unsigned long long)v.first, v.second / 1e3);
@@ -1137,9 +1145,15 @@ class Host {
     if (!c.submits_noted.empty()) all += "; submits by type";
     for (const auto& [type, n] : c.submits_noted) all += " " + std::to_string(type) + ":" + std::to_string(n);
     c.submits_noted.clear();
-    say("calls: %s: %llu in %.2f s, %.1f ms here;%s", c.name.c_str(), (unsigned long long)count,
-        std::chrono::duration<double>(now - c.calls_since).count(), sum / 1e3, all.c_str());
+    // Durations are accumulated RPC wall time (possibly overlapping),
+    // not GPU execution time. WaitCompletions is a blocking notification.
+    say("calls: %s: %llu in %.2f s, %.1f ms RPC total (notification waits %llu/%.1f ms, other RPC %.1f ms); "
+        "completed %llu, with GPU timestamps %llu;%s", c.name.c_str(), (unsigned long long)count,
+        std::chrono::duration<double>(now - c.calls_since).count(), sum / 1e3,
+        (unsigned long long)waits, wait_us / 1e3, (sum - wait_us) / 1e3,
+        (unsigned long long)c.completed_noted, (unsigned long long)c.timed_noted, all.c_str());
     c.calls_noted.clear();
+    c.completed_noted = c.timed_noted = 0;
   }
 
   int32_t dispatch(Client& c, int fd, const gpulink::Request& rq, const uint8_t* struct_in,
@@ -1541,7 +1555,10 @@ class Host {
       case kRgfxAccelMethodSurfaceBlock:
         // In place alone, as ikernel names the surface's pages in the surface RAM (two inputs
         // more than the bundle's six); a copy is the process's own to keep.
-        if (n_in != 8 || n_out != 5) return kIOReturnUnsupported;
+        if (n_in != 8 || n_out != 5) {
+          note_surface_refusal("not a surface-RAM request (scalar counts)", n_in, n_out);
+          return kIOReturnUnsupported;
+        }
         return surface_block(c, in, struct_in, rq.struct_in_size, rp, gone);
       case kRgfxAccelMethodSurfaceBlockRelease:
         if (n_in != 1) return kIOReturnBadArgument;
@@ -1825,6 +1842,8 @@ class Host {
         RgfxCbComplete done;
         if (g_verbose && words[1] >= sizeof done) {
           memcpy(&done, const_cast<uint8_t*>(complete + RGFX_RING_HEADER_SIZE + at % data), sizeof done);
+          ++c.completed_noted;
+          if (done.gpu_start_ns && done.gpu_end_ns >= done.gpu_start_ns) ++c.timed_noted;
           note_gpu_time(c, done.gpu_start_ns, done.gpu_end_ns);
           if (g_trace) {
             std::lock_guard<std::mutex> tracing(trace_lock_);
@@ -2100,6 +2119,14 @@ class Host {
     return false;
   }
 
+  // These refusals can mean an ordinary copy fallback, not a lost surface.
+  // Limit diagnostics per boot so a busy compositor cannot flood its log.
+  void note_surface_refusal(const char* reason, uint64_t a, uint64_t b) {
+    if (g_verbose && surface_preflight_reports_.fetch_add(1, std::memory_order_relaxed) < 16)
+      say("surface block fallback: %s (%llu, %llu)", reason,
+          (unsigned long long)a, (unsigned long long)b);
+  }
+
   // The kext's selector 0x109, in place: the block of the surface in[4], whose pages are the
   // in[7] bytes of the surface RAM from in[6]. A new block names them to the device, cached; a
   // block there is shared with the asker's context.
@@ -2110,10 +2137,17 @@ class Host {
     const uint32_t surface = static_cast<uint32_t>(in[4]);
     // Cached alone: this device lays no texture over a surface's pages (rt), and refuses a
     // block that is not.
-    if (!surfaces_in_place_ || in[3] != 1 || in[5] == 0 || !surface) return kIOReturnUnsupported;
-    if (size == 0 || size > kSurfaceSpan || length == 0 || ram_offset % kPage || length % kPage ||
-        ram_offset > ram_size_ || length > ram_size_ - ram_offset)
+    if (!surfaces_in_place_ || in[3] != 1 || in[5] == 0 || !surface) {
+      note_surface_refusal(!surfaces_in_place_ ? "in-place unavailable" :
+                           in[3] != 1 ? "not cached" :
+                           !in[5] ? "no page runs" : "no surface ID", surface, in[3]);
       return kIOReturnUnsupported;
+    }
+    if (size == 0 || size > kSurfaceSpan || length == 0 || ram_offset % kPage || length % kPage ||
+        ram_offset > ram_size_ || length > ram_size_ - ram_offset) {
+      note_surface_refusal("surface RAM extent/alignment", size, length);
+      return kIOReturnUnsupported;
+    }
     const bool with_layout = struct_in_size >= sizeof(RgfxSurfacePagesLayout);
     std::unique_lock<std::mutex> hold(surface_lock_);
     for (;;) {
@@ -2662,6 +2696,7 @@ class Host {
   std::map<uint32_t, SurfaceBlock> surfaces_;  // by IOSurfaceID
   uint64_t surface_serials_ = 0;
   uint64_t surface_locks_ = 0, surface_downloads_ = 0;
+  std::atomic<uint32_t> surface_preflight_reports_{0};
   uint32_t surfaces_refused_ = 0, surface_downloads_refused_ = 0, surface_waits_out_ = 0;
 
   DisplayOut* display_out_ = nullptr;  // --display: where presented surfaces go

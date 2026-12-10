@@ -1222,3 +1222,75 @@ file overwrite performed during installation. Existing guest
 launch, actual shader coverage, interface and performance are
 awaiting user testing. This is not a public release or a claim that
 compression artifacts are fixed.
+
+### S23 test2 live-log follow-up / test3 candidate
+
+The test2 boot (2026-12-10, 23:11 local device time) selected the
+app-local Turnip after the expected system Vulkan floor refusal.
+GPU-host and ikernel remained alive. Saved logs show nine SurfaceBlock
+(0x109) unsupported replies and a first StorageElement refusal for
+backdrop_capture_compute_tile_lph, slot 1, format RGB10A82PXR10,
+case Absent, backing Texture. The Shared surface opt-in was present
+in the real host environment. Backing Texture is not proof of
+an IOSurface nor proof of a standalone Private allocation: it also
+covers other images, including heap textures. Spotlight was killed
+(signal 9); Android logged memory-pressure events, but the reason
+for that particular kill was not established. No relevant Android
+crash-buffer entry was found. Precision notes are not failed pipeline
+creation. Absence of the earlier luma_boost refusal in this capture
+does not qualify that draw.
+
+Enable the previously validated standalone Private XR10 allocation
+through Device::new_texture only when the explicit
+M2V_ENABLE_XR10_PRIVATE_STORAGE=1 switch is set, the descriptor
+has exact ShaderRead | ShaderWrite, Private mode and an index,
+and the existing split_storage_plans accepts the shape and the full
+physical image usage. The Android test candidate sets the switch
+alongside the Shared surface switch; no-xr10-storage disables both.
+The existing generic storage refusals, specialized write-only
+formatless static-slot interface, and unsupported heap, write-only
+allocation, render-target and view combinations remain gated.
+Unsupported plans retain the original ordinary texture path.
+The runtime now emits at most 16 storage-refusal reports with
+descriptor, slot, access, storage read, formatless/unbound flags,
+pair availability and allocation origin, and at most 16 successful
+paired dispatch-recording reports with function name and slot mask.
+Recording is not GPU completion.
+
+ARM64 native compute regression with public Private allocation on
+and off passed on both Turnip versions in the initial run. Added
+checks that the switch leaves other usages on the original path.
+Final old-driver suite passed 7/7 (native, four Shared placements,
+two ordered-render tests). The newer driver again failed the native
+half sampled read (zero code, decoded -0.7529412, expected
+-0.2509804) and one both-copied surface partial-write RGB comparison
+(zero instead of 602933624); the other three surface cases and both
+ordered tests passed. These are consistent with the previously
+reproduced intermittent RGB faults, not proof of the underlying
+cause. Final v3 diagnostic binary passed native float/half on old
+driver with both switch values. Tests ran under Termux with the
+validation layer and without a compression override. The real
+backdrop kernel's descriptor and success remain to be observed.
+
+The verbose GPU-host report now separates WaitCompletions long-poll
+wall time from other RPC wall time, counts completed records and
+records with valid GPU timestamps. This corrects the interpretation
+of the 74.7 s, 34.7 s and 28 s accumulated waits in test2: the wait
+is a blocking notification service, and durations can overlap.
+They are not measured GPU execution latency. The new bounded
+SurfaceBlock preflight diagnostics distinguish non-surface-RAM
+scalar counts, unsupported caching/page-run/ID conditions and
+invalid extents/alignment. Refusal may trigger the existing copy
+fallback, not lost content. No surface allocation or scheduling
+policy changed. Host compiled with existing -Werror.
+
+Rebuilt ARM64 release GPU library, compiler helper and host;
+reused the unchanged kernel and wire-3 guest bundle. Test3 candidate
+versionCode 3, versionName 0.1-s23-test3, 20607408 bytes, SHA-256
+aed7de78d7064fba4e9ebfef8435dee5e54d6632085040561d125fceff6912fa.
+Same signing certificate and previous 21-library Turnip 26.0.6
+closure verified byte-for-byte; APK archive verified.
+Prior test2 APK preserved in build/apk-backups/idroid-0.1-s23-test2.apk.
+Candidate at build/apk/idroid.apk, not installed or booted in this
+work unit. The live test2 session was not stopped, and guest data
+was not modified. Private logs remain on the device, not in Git.
