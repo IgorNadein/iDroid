@@ -2551,7 +2551,7 @@ index 59e3f0b259958cbc637cfb64d3b5c37996331fc5..7147441b2b017d30f46503c2bb13453b
 +    assert_eq!(plane_read_usage(sampled, false, true, false, |_| true).as_raw(), sampled.as_raw());
 +}
 diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
-index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..170373c54d27d41e8d9af9a1f0e17c4c68946f5c 100644
+index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..7c31c61f1713837a87b62b92fdf4eb2c07d47a8e 100644
 --- a/crates/metal2vulkan-runtime/src/texture.rs
 +++ b/crates/metal2vulkan-runtime/src/texture.rs
 @@ -1565,7 +1565,27 @@ impl Device {
@@ -2583,7 +2583,43 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..170373c54d27d41e8d9af9a1f0e17c4c
      }
  
      /// No Metal counterpart of its own: a texture as [`Device::new_texture`] makes it, of any
-@@ -2066,6 +2086,7 @@ impl Device {
+@@ -1626,9 +1646,18 @@ impl Device {
+         &self,
+         descriptor: &TextureDescriptor,
+     ) -> Result<(vk::MemoryRequirements, bool), Error> {
++        let core = self.core();
++        if split_heap_candidate(descriptor) {
++            let (shape, plan, usage) = self.prepare(descriptor)?;
++            plane_read(descriptor, &plan)?;
++            if let Some((rgb, alpha)) = split_heap_plans(core, descriptor, &shape, usage, plan) {
++                let (requirements, dedicated, _) =
++                    split_heap_requirements(core, descriptor, &shape, &rgb, &alpha);
++                return Ok((requirements, dedicated));
++            }
++        }
+         let (shape, plan, _) = self.prepare(descriptor)?;
+         plane_read(descriptor, &plan)?;
+-        let core = self.core();
+         let (own, dedicated) = image_requirements(core, descriptor, &shape, &plan);
+         // A texture with a second plane lies in the heap with it, after its own image
+         // ([`plane_offset`]).
+@@ -1804,7 +1833,14 @@ impl Device {
+             return self.heap_texels(descriptor, Reach::Index(index), heap, offset);
+         }
+         let source = self.heap_source(descriptor, heap, offset)?;
+-        self.texture(descriptor, Reach::Index(index), source, None)
++        let split = if index.is_some() && split_heap_candidate(descriptor) {
++            let (shape, plan, usage) = self.prepare(descriptor)?;
++            split_heap_plans(self.core(), descriptor, &shape, usage, plan).is_some()
++        } else { false };
++        if split && !matches!(&source, Source::Heap(block, ..) if block.memory.class == MemoryClass::Private) {
++            return Err(Error::Unsupported(Gap::HeapTexture { pixel_format: descriptor.pixel_format }));
++        }
++        self.texture_answered(descriptor, Reach::Index(index), source, None, None, split)
+     }
+ 
+     /// `MTLHeap`'s `newTextureWithDescriptor:offset:`, for a texture reached through its views
+@@ -2066,6 +2102,7 @@ impl Device {
                          index,
                          (sampled, storage, None),
                          None,
@@ -2591,7 +2627,7 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..170373c54d27d41e8d9af9a1f0e17c4c
                      )
                  }?;
                  Some((index, owner))
-@@ -2140,7 +2161,7 @@ impl Device {
+@@ -2140,7 +2177,7 @@ impl Device {
              unsafe { in_place_fit(core, d, &shape, plan, over.bind) }
          });
          match fit {
@@ -2600,7 +2636,7 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..170373c54d27d41e8d9af9a1f0e17c4c
              Err(Unmade::Unfit(cause)) => Ok(Some(cause)),
              Err(Unmade::Failed(error)) => Err(error),
          }
-@@ -2155,7 +2176,7 @@ impl Device {
+@@ -2155,7 +2192,7 @@ impl Device {
          source: Source<'_>,
          fence: Option<&mut dyn RestoreFence>,
      ) -> Result<Texture, Error> {
@@ -2609,7 +2645,7 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..170373c54d27d41e8d9af9a1f0e17c4c
      }
  
      /// [`Device::texture`]'s texture, answering as `answered` says where it is given: a texture
-@@ -2171,6 +2192,7 @@ impl Device {
+@@ -2171,6 +2208,7 @@ impl Device {
          source: Source<'_>,
          fence: Option<&mut dyn RestoreFence>,
          answered: Option<Answered>,
@@ -2617,23 +2653,25 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..170373c54d27d41e8d9af9a1f0e17c4c
      ) -> Result<Texture, Error> {
          let d = *descriptor;
          let (shape, mut plan, usage) = self.prepare(&d)?;
-@@ -2182,6 +2204,37 @@ impl Device {
+@@ -2182,6 +2220,46 @@ impl Device {
              Reach::Views => None,
          };
          let core = self.core();
-+        // Explicitly qualified paired storage creation, either a Private
-+        // image of its own or a runtime-owned Shared surface. The public
++        // Explicitly qualified paired storage creation: a Private image,
++        // a placed Private heap pair, or a runtime-owned Shared surface. The public
 +        // entry points check the experimental opt-in before reaching here.
 +        let split_alpha = if split_test {
 +            assert!(index.is_some());
 +            assert!(match (&source, &answered) {
 +                (Source::Plain, None) => d.storage_mode == StorageMode::Private,
++                (Source::Heap(block, ..), None) => d.storage_mode == StorageMode::Private
++                    && block.memory.class == MemoryClass::Private && split_heap_candidate(&d),
 +                (Source::Over(..), Some(_)) => d.storage_mode == StorageMode::Shared,
 +                _ => false,
 +            });
 +            assert!(!usage.contains(TextureUsage::PIXEL_FORMAT_VIEW));
 +            assert!(!usage.contains(TextureUsage::RENDER_TARGET)
-+                || (matches!(&source, Source::Plain) && split_render_usage(&d)));
++                || (matches!(&source, Source::Plain | Source::Heap(..)) && split_render_usage(&d)));
 +            let (rgb, alpha) = split_storage_plans(core, &d, &shape, usage, plan)
 +                .ok_or(Error::Unsupported(Gap::TextureFormat {
 +                    pixel_format: d.pixel_format,
@@ -2647,6 +2685,13 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..170373c54d27d41e8d9af9a1f0e17c4c
 +                    cause: TextureFormatCause::SecondPlane,
 +                }));
 +            }
++            if let Source::Heap(block, heap, offset) = &source {
++                // Refuse the whole pair before binding either image. The size
++                // query and the two bindings use this identical calculation.
++                let (requirements, dedicated, _) = split_heap_requirements(core, &d, &shape, &rgb, &alpha);
++                let fit = heap_fit(core, &d, block.memory.class, &requirements, dedicated)?;
++                heap_place(*heap, *offset, fit, block.memory.base(), block.memory.len)?;
++            }
 +            plan = rgb;
 +            Some(alpha)
 +        } else {
@@ -2655,7 +2700,7 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..170373c54d27d41e8d9af9a1f0e17c4c
          // A texture of a format with a second plane that shaders read or a pass renders holds the
          // plane in an image of its own ([`Image`]'s `plane`), made first, so that it frees itself
          // where the texture's own image fails: none lies over a buffer's bytes, where the plane is
-@@ -2190,7 +2243,7 @@ impl Device {
+@@ -2190,7 +2268,7 @@ impl Device {
          // (`planed_end`, from the range's first byte).
          let mut planed_end = None;
          plane_read(&d, &plan)?;
@@ -2664,7 +2709,20 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..170373c54d27d41e8d9af9a1f0e17c4c
              Some(_) if answered.is_some() => None,
              Some(_) if matches!(source, Source::Over(..)) => {
                  return Err(Error::Unsupported(Gap::TextureOverBuffer {
-@@ -2522,6 +2575,12 @@ impl Device {
+@@ -2202,7 +2280,11 @@ impl Device {
+                     Source::Heap(block, heap, offset) => {
+                         let (own, _) = image_requirements(core, &d, &shape, &plan);
+                         let (planed, _) = image_requirements(core, &d, &shape, &second);
+-                        let at = plane_offset(&own, &planed);
++                        let at = if split_test {
++                            split_heap_plane_offset(core, &own, &planed)
++                        } else {
++                            plane_offset(&own, &planed)
++                        };
+                         planed_end = Some(at.saturating_add(planed.size));
+                         Bind::Heap {
+                             memory: block.memory.device_memory(),
+@@ -2522,6 +2604,12 @@ impl Device {
                      .and_then(|plane| plane.sampled.map(|view| (view, plane.home)))
              });
          let two_plane = index.is_some() && plane.is_some();
@@ -2677,7 +2735,7 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..170373c54d27d41e8d9af9a1f0e17c4c
          // The texture's elements of set 1, written as it takes its index; a refusal frees the
          // image as `image` drops.
          let index = match index {
-@@ -2540,6 +2599,7 @@ impl Device {
+@@ -2540,6 +2628,7 @@ impl Device {
                          index,
                          (element, storage, plane),
                          looped,
@@ -2685,7 +2743,7 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..170373c54d27d41e8d9af9a1f0e17c4c
                      )
                  }?;
                  Some((index, owner))
-@@ -2798,6 +2858,8 @@ struct Plan {
+@@ -2798,6 +2887,8 @@ struct Plan {
      /// query makes the plane with the sampled and feedback usages at the texture's extent
      /// ([`planned`]).
      plane_loop: bool,
@@ -2694,7 +2752,7 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..170373c54d27d41e8d9af9a1f0e17c4c
  }
  
  impl Plan {
-@@ -2923,6 +2985,9 @@ impl Plan {
+@@ -2923,6 +3014,9 @@ impl Plan {
          if looped {
              usage |= vk::ImageUsageFlags::ATTACHMENT_FEEDBACK_LOOP_EXT;
          }
@@ -2704,7 +2762,7 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..170373c54d27d41e8d9af9a1f0e17c4c
          Plan {
              format,
              usage,
-@@ -3246,7 +3311,10 @@ fn check_over(
+@@ -3246,7 +3340,10 @@ fn check_over(
      // attachment (`Plan::linear_inputs`); else a pass that attaches it takes the no inputs form.
      let renders = plan.aspects == vk::ImageAspectFlags::COLOR
          && plan.usage.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT);
@@ -2716,7 +2774,7 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..170373c54d27d41e8d9af9a1f0e17c4c
          plan.linear_inputs = true;
          plan.linear_inputs = fits(linear_extent(core, shape, plan, laid.handle()));
      }
-@@ -3491,6 +3559,15 @@ fn linear_layout(
+@@ -3491,6 +3588,15 @@ fn linear_layout(
      shape: &Shape,
      plan: &Plan,
  ) -> Option<(u64, u64, u64)> {
@@ -2732,7 +2790,7 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..170373c54d27d41e8d9af9a1f0e17c4c
      let max = linear_extent(core, shape, plan, None)?;
      if d.width > max.width || d.height > max.height {
          return None;
-@@ -3503,15 +3580,15 @@ fn linear_layout(
+@@ -3503,15 +3609,15 @@ fn linear_layout(
      let device = &core.device;
      // SAFETY: the device is live, and makes a linear image of the format, usage and extent.
      let image = unsafe { device.create_image(&info, None) }.ok()?;
@@ -2753,7 +2811,7 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..170373c54d27d41e8d9af9a1f0e17c4c
          let requirements = device.get_image_memory_requirements(image);
          device.destroy_image(image, None);
          (layout, requirements)
-@@ -3843,15 +3920,24 @@ fn planned(
+@@ -3843,15 +3949,24 @@ fn planned(
      // renders it in, in place of the attachment layout. Else a pass that attaches it takes the no
      // inputs form.
      let input = vk::ImageUsageFlags::INPUT_ATTACHMENT;
@@ -2781,7 +2839,7 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..170373c54d27d41e8d9af9a1f0e17c4c
              plan.home = vk::ImageLayout::GENERAL;
          }
      }
-@@ -3882,12 +3968,122 @@ fn planned(
+@@ -3882,12 +3997,153 @@ fn planned(
              plan.plane_loop = fits(&core.image_format_properties(&info));
          }
      }
@@ -2829,6 +2887,37 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..170373c54d27d41e8d9af9a1f0e17c4c
 +                    FormatUsage::StorageImageReadWithoutFormat,
 +                )
 +        })
++}
++
++/// The heap query and allocation select the exact same paired plans.
++fn split_heap_candidate(d: &TextureDescriptor) -> bool {
++    d.pixel_format == PixelFormat::RGB10A82PXR10
++        && d.storage_mode == StorageMode::Private
++        && split_render_usage(d)
++        && std::env::var_os("M2V_ENABLE_XR10_HEAP_STORAGE").is_some_and(|v| v == "1")
++}
++
++fn split_heap_plans(core: &Core, d: &TextureDescriptor, shape: &Shape,
++                    usage: TextureUsage, plan: Plan) -> Option<(Plan, Plan)> {
++    if !split_heap_candidate(d) { return None; }
++    let (rgb, alpha) = split_storage_plans(core, d, shape, usage, plan)?;
++    split_render_supported(core, &rgb, &alpha).then_some((rgb, alpha))
++}
++
++fn split_heap_plane_offset(core: &Core, own: &vk::MemoryRequirements, plane: &vk::MemoryRequirements) -> u64 {
++    own.size.next_multiple_of(plane.alignment.max(core.granularity).max(1))
++}
++
++fn split_heap_requirements(core: &Core, d: &TextureDescriptor, shape: &Shape,
++                           rgb: &Plan, alpha: &Plan) -> (vk::MemoryRequirements, bool, u64) {
++    let (own, dedicated) = image_requirements(core,d,shape,rgb);
++    let (plane, apart) = image_requirements(core,d,shape,alpha);
++    let at = split_heap_plane_offset(core,&own,&plane);
++    (vk::MemoryRequirements {
++        size: at + plane.size,
++        alignment: own.alignment.max(plane.alignment),
++        memory_type_bits: own.memory_type_bits & plane.memory_type_bits,
++    }, dedicated || apart, at)
 +}
 +
 +/// Candidate optimal-image plans for split XR10 shader writes. Both
@@ -2904,7 +2993,7 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..170373c54d27d41e8d9af9a1f0e17c4c
  /// Whether a format held so gives Metal's values through its view, with no conversion in the
  /// shader but the one every identity function makes where a texture's word names it: an
  /// extended-range format held as the UNORM codes of its bits (`ExtendedRangeUnorm`), whose
-@@ -4171,6 +4367,7 @@ fn form(core: &Core, d: &TextureDescriptor, usage: TextureUsage) -> Result<Plan,
+@@ -4171,6 +4427,7 @@ fn form(core: &Core, d: &TextureDescriptor, usage: TextureUsage) -> Result<Plan,
          linear_loop: false,
          linear_inputs: false,
          plane_loop: false,
@@ -2912,7 +3001,7 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..170373c54d27d41e8d9af9a1f0e17c4c
      })
  }
  
-@@ -4417,7 +4614,7 @@ fn second_plane(
+@@ -4417,7 +4674,7 @@ fn second_plane(
      size_within(shape.extent, shape.layers, &properties)?;
      // SAFETY: the device is live, and its image format query makes the plan's image over the
      // shape.
@@ -2921,7 +3010,7 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..170373c54d27d41e8d9af9a1f0e17c4c
          unsafe { make(core, d, shape, plan, bind) }.map_err(|unmade| unmade.error(d))?;
      core.counters.rise(Gauge::Textures);
      let plane = Arc::new(Image {
-@@ -4426,7 +4623,7 @@ fn second_plane(
+@@ -4426,7 +4683,7 @@ fn second_plane(
          backing,
          bytes,
          sampled,
@@ -2930,7 +3019,7 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..170373c54d27d41e8d9af9a1f0e17c4c
          home: plan.home,
          attachment_reads: false,
          shadowing: None,
-@@ -4468,7 +4665,13 @@ fn without_loop_where_unfit<T>(
+@@ -4468,7 +4725,13 @@ fn without_loop_where_unfit<T>(
      plan: &mut Plan,
      mut attempt: impl FnMut(&Plan) -> Result<T, Unmade>,
  ) -> Result<T, Unmade> {
@@ -2945,7 +3034,7 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..170373c54d27d41e8d9af9a1f0e17c4c
      if matches!(made, Err(Unmade::Unfit(_))) && (plan.linear_loop || plan.linear_inputs) {
          plan.linear_loop = false;
          plan.linear_inputs = false;
-@@ -4555,7 +4758,8 @@ unsafe fn unfit(
+@@ -4555,7 +4818,8 @@ unsafe fn unfit(
  
  /// Why the device's linear image of `bind`, a [`Bind::InPlace`], does not lie as the texture's
  /// bytes do, as [`make`] finds it ([`unfit`]): the image is made as `make` makes it, read and
@@ -2955,7 +3044,7 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..170373c54d27d41e8d9af9a1f0e17c4c
  ///
  /// # Safety
  ///
-@@ -4566,9 +4770,9 @@ unsafe fn in_place_fit(
+@@ -4566,9 +4830,9 @@ unsafe fn in_place_fit(
      shape: &Shape,
      plan: &Plan,
      bind: Bind,
@@ -2967,7 +3056,7 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..170373c54d27d41e8d9af9a1f0e17c4c
      };
      let device = &core.device;
      let mut list = plan.format_list();
-@@ -4596,7 +4800,7 @@ unsafe fn in_place_fit(
+@@ -4596,7 +4860,7 @@ unsafe fn in_place_fit(
      unsafe { device.destroy_image(image, None) };
      match cause {
          Some(cause) => Err(Unmade::Unfit(cause)),
@@ -2976,7 +3065,7 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..170373c54d27d41e8d9af9a1f0e17c4c
      }
  }
  
-@@ -4692,6 +4896,9 @@ enum Unplaced {
+@@ -4692,6 +4956,9 @@ enum Unplaced {
  enum Bind {
      /// A place in a texture block, or memory of its own.
      Pooled,
@@ -2986,7 +3075,7 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..170373c54d27d41e8d9af9a1f0e17c4c
      /// A linear image, made preinitialized (made undefined for the import `handle`, where the
      /// memory is an import's), at `at` in a block at `base` in the allocation `memory`, of type
      /// `memory_type` and of `block_len` bytes, where the device lays its rows `bytes_per_row`
-@@ -4863,6 +5070,8 @@ impl Made {
+@@ -4863,6 +5130,8 @@ impl Made {
          let info = match bind {
              Bind::InPlace { handle, .. } => linear_info(info, plan, handle, &mut external),
              Bind::Pooled | Bind::Heap { .. } => info,
@@ -2995,7 +3084,7 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..170373c54d27d41e8d9af9a1f0e17c4c
          };
          let started = crate::host_time();
          // SAFETY: the caller's contract: the device makes such an image.
-@@ -5910,6 +6119,9 @@ impl Texture {
+@@ -5910,6 +6179,9 @@ impl Texture {
          let inner = &self.inner;
          let p = &inner.descriptor;
          let gap = |kind| Err(Error::Unsupported(Gap::TextureView { kind }));
@@ -3005,7 +3094,7 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..170373c54d27d41e8d9af9a1f0e17c4c
          // Metal answers nil for every view of a memoryless texture.
          if p.storage_mode == StorageMode::Memoryless {
              return Err(Error::Refused(Refusal::MemorylessView));
-@@ -6185,6 +6397,7 @@ impl Texture {
+@@ -6185,6 +6457,7 @@ impl Texture {
                          index,
                          (element, storage, plane_element),
                          looped,
@@ -3013,7 +3102,7 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..170373c54d27d41e8d9af9a1f0e17c4c
                      )
                  }?;
                  Some((index, owner))
-@@ -7592,11 +7805,29 @@ pub(crate) trait TextureObject {
+@@ -7592,11 +7865,29 @@ pub(crate) trait TextureObject {
      }
  
      /// Of a texture in place over a buffer, the memory a command reaches through it, as the
@@ -3047,7 +3136,7 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..170373c54d27d41e8d9af9a1f0e17c4c
      }
  
      /// Its id in the compute encoders' hazard sets: its heap's where the consumer placed it in a
-@@ -7621,7 +7852,9 @@ pub(crate) trait TextureObject {
+@@ -7621,7 +7912,9 @@ pub(crate) trait TextureObject {
          let d = &self.object().descriptor;
          let written =
              usage_taken(d).contains(TextureUsage::SHADER_WRITE) && !multisampled(d.texture_type);
@@ -3058,7 +3147,7 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..170373c54d27d41e8d9af9a1f0e17c4c
          (written && !stored).then_some(d.pixel_format)
      }
  
-@@ -7652,6 +7885,63 @@ pub(crate) trait TextureObject {
+@@ -7652,6 +7945,63 @@ pub(crate) trait TextureObject {
          self.object().two_plane
      }
  
@@ -3088,15 +3177,15 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..170373c54d27d41e8d9af9a1f0e17c4c
 +                || inner.alpha_plane().is_some_and(|p| p.inner.imaged().storage.is_some()))
 +    }
 +
-+    /// The initial read/write qualification covers standalone Private
-+    /// optimal images only. Check both actual physical storage formats,
-+    /// not the logical Metal format or the sampled view's swizzle.
-+    /// Buffer-backed linear images and heap aliases need separate proofs.
++    /// Check both actual physical storage formats of a qualified Private
++    /// optimal pair. A heap pair also requires its tracked placement and
++    /// the independent heap opt-in; buffer-backed linear images remain gated.
 +    fn split_storage_read_write(&self) -> bool {
 +        let inner = self.object();
 +        if !self.split_storage()
 +            || inner.descriptor.storage_mode != StorageMode::Private
-+            || inner.heap.is_some()
++            || (inner.heap.is_some() && (inner.place.is_none()
++                || !split_heap_candidate(&inner.descriptor)))
 +            || inner.named.is_some()
 +            || inner.planes.is_some()
 +        {
@@ -3122,7 +3211,7 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..170373c54d27d41e8d9af9a1f0e17c4c
      /// Where it has a storage element the device cannot write without a format: a texture buffer
      /// whose format's buffer features lack `VK_FORMAT_FEATURE_2_STORAGE_WRITE_WITHOUT_FORMAT_BIT`
      /// ([`Texels`]' `writes`). An image has a storage view only where its format has the bit
-@@ -8344,7 +8634,10 @@ impl Buffer {
+@@ -8344,7 +8694,10 @@ impl Buffer {
          let d = self.over_descriptor(descriptor);
          let pf = d.pixel_format;
          if formats::second_plane(pf).is_some() {
@@ -3134,7 +3223,7 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..170373c54d27d41e8d9af9a1f0e17c4c
          }
          let gap = || {
              Error::Unsupported(Gap::TextureFormat {
-@@ -8410,7 +8703,7 @@ impl Buffer {
+@@ -8410,7 +8763,7 @@ impl Buffer {
          let (offset, bytes_per_row) = planes[0];
          let over = Source::Over(self, offset, bytes_per_row, Unplaced::Copy);
          let reach = Reach::Index(index);
@@ -3143,7 +3232,7 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..170373c54d27d41e8d9af9a1f0e17c4c
      }
  
      /// [`Buffer::new_ycbcr_texture`] of `d`, of a format with a second plane of its own
-@@ -8430,9 +8723,10 @@ impl Buffer {
+@@ -8430,9 +8783,10 @@ impl Buffer {
          d: &TextureDescriptor,
          index: Option<u32>,
          planes: [(u64, u64); 2],
@@ -3155,7 +3244,7 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..170373c54d27d41e8d9af9a1f0e17c4c
              || d.texture_type != TextureType::Type2D
              || d.mipmap_level_count != 1
              || d.sample_count != 1
-@@ -8444,15 +8738,87 @@ impl Buffer {
+@@ -8444,15 +8798,87 @@ impl Buffer {
          }
          let device = self.device();
          // The texture's own refusals come before its alpha plane is made.
@@ -3246,7 +3335,7 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..170373c54d27d41e8d9af9a1f0e17c4c
          let image = alpha.inner.imaged();
          let mapped = plan.second_of(d).and_then(|second| second.sampled);
          let element = match (mapped, image.sampled) {
-@@ -8483,8 +8849,8 @@ impl Buffer {
+@@ -8483,8 +8909,8 @@ impl Buffer {
              }),
          };
          let (offset, bytes_per_row) = planes[0];
@@ -3257,7 +3346,7 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..170373c54d27d41e8d9af9a1f0e17c4c
      }
  
      /// No Metal counterpart, as Metal makes every texture over a buffer in place: whether
-@@ -9162,7 +9528,7 @@ impl Device {
+@@ -9162,7 +9588,7 @@ impl Device {
              format: plan.format,
              usage: plan.linear_usage(),
              looped: plan.reads_attachments() && self.core().feedback_loop,
@@ -3266,7 +3355,7 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..170373c54d27d41e8d9af9a1f0e17c4c
                  && plan.aspects == vk::ImageAspectFlags::COLOR
                  && plan.usage.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT),
              view_formats: plan.view_formats.clone(),
-@@ -9306,6 +9672,7 @@ impl Device {
+@@ -9306,6 +9732,7 @@ impl Device {
                          index,
                          (element, storage, None),
                          looped,
@@ -3274,7 +3363,7 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..170373c54d27d41e8d9af9a1f0e17c4c
                      )
                  }?;
                  Some((index, owner))
-@@ -9375,3 +9742,74 @@ impl Texture {
+@@ -9375,3 +9802,74 @@ impl Texture {
          }
      }
  }
@@ -4804,10 +4893,10 @@ index d5e80b66a3f53ef96e97807b8b9383c8e61df177..d817b26beb727cf719eaf6a552cc1c02
 +}
 diff --git a/crates/metal2vulkan-runtime/src/texture/split_storage_gpu.rs b/crates/metal2vulkan-runtime/src/texture/split_storage_gpu.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..434d1653fee4d796b437a2445ee6df0893da52b1
+index 0000000000000000000000000000000000000000..ec64f00b99c94afc1e700f9a0ed7fe3b74c6be6d
 --- /dev/null
 +++ b/crates/metal2vulkan-runtime/src/texture/split_storage_gpu.rs
-@@ -0,0 +1,2046 @@
+@@ -0,0 +1,2209 @@
 +//! Hardware test of translated AIR with real split XR10 storage images.
 +//! The ordinary texture creation/dispatch refusal remains in place.
 +
@@ -6480,6 +6569,19 @@ index 0000000000000000000000000000000000000000..434d1653fee4d796b437a2445ee6df08
 +/// with a snapshot after each render/compute transition.
 +#[test]
 +fn split_storage_render_read_write_transitions() {
++    render_read_write_transitions(false);
++}
++
++#[test]
++fn split_storage_heap_read_write_transitions() {
++    if !std::env::var_os("M2V_ENABLE_XR10_HEAP_STORAGE").is_some_and(|v| v == "1") {
++        println!("SKIPPED: heap opt-in not enabled");
++        return;
++    }
++    render_read_write_transitions(true);
++}
++
++fn render_read_write_transitions(heap_test: bool) {
 +    use crate::tests::draw::on_device::{Buffers, run, state};
 +    use crate::{
 +        ClearColor, ColorAttachmentDescriptor, ComputePipelineDescriptor, DispatchType,
@@ -6550,7 +6652,7 @@ index 0000000000000000000000000000000000000000..434d1653fee4d796b437a2445ee6df08
 +        let public =
 +            std::env::var_os("M2V_ENABLE_XR10_RENDER_STORAGE").is_some_and(|v| v == "1");
 +        let _indices = device
-+            .grant_indices(crate::IndexClass::Texture, 1, 1)
++            .grant_indices(crate::IndexClass::Texture, 1, if heap_test { 2 } else { 1 })
 +            .expect("index");
 +        // Query the actual standalone backdrop extent from the test3 log;
 +        // this is a plan check only, not a full-size shader execution.
@@ -6572,6 +6674,43 @@ index 0000000000000000000000000000000000000000..434d1653fee4d796b437a2445ee6df08
 +            assert_eq!(core.counters.gauges().textures, 0);
 +            assert_eq!(core.counters.gauges().descriptor_slots, 0);
 +        };
++        if heap_test {
++            for (width, height) in [(492, 198), (36, 36), (420, 18)] {
++                let real = TextureDescriptor { width, height, ..d };
++                let fit = device
++                    .heap_texture_size_and_align(&real)
++                    .expect("logged heap extent fit");
++                let (shape, plan, usage) = device.prepare(&real).expect("logged heap plan");
++                let (rgb, alpha) = split_heap_plans(core, &real, &shape, usage, plan)
++                    .expect("logged heap pair");
++                let (req, dedicated, at) =
++                    split_heap_requirements(core, &real, &shape, &rgb, &alpha);
++                assert_eq!(
++                    fit,
++                    heap_fit(core, &real, MemoryClass::Private, &req, dedicated).unwrap()
++                );
++                let block = device
++                    .take_block(MemoryClass::Private, fit.size)
++                    .expect("logged heap block");
++                let heap = HeapRange {
++                    block: block.id,
++                    offset: 0,
++                    len: fit.size,
++                };
++                let texture = device
++                    .new_heap_texture(&real, Some(1), heap, 0)
++                    .expect("logged heap allocation");
++                assert!(texture.split_storage_read_write());
++                let img = texture.inner.imaged();
++                assert!(at >= img.bytes && at + img.plane.as_ref().unwrap().bytes <= fit.size);
++                println!(
++                    "{name}: actual logged heap allocation {width}x{height}, {fit:?}, alpha at {at}"
++                );
++                drop(texture);
++                retired();
++                device.release_block(block).expect("logged heap release");
++            }
++        }
 +        // Same semantic usage with the public ShaderWrite bit; the
 +        // new switch must not make any other resource a storage pair.
 +        for (desc, expected) in [
@@ -6644,10 +6783,12 @@ index 0000000000000000000000000000000000000000..434d1653fee4d796b437a2445ee6df08
 +            .flat_map(u32::to_le_bytes)
 +            .collect();
 +        let coords = buffers.of(&device, &coords);
-+        let outs: Vec<_> = (0..5)
++        let phases = if heap_test { 11 } else { 5 };
++        let neighbour_out = buffers.of(&device, &vec![0; N * 4]);
++        let outs: Vec<_> = (0..phases)
 +            .map(|_| buffers.of(&device, &vec![0; N * 16]))
 +            .collect();
-+        let raws: Vec<_> = (0..5)
++        let raws: Vec<_> = (0..phases)
 +            .map(|_| buffers.of(&device, &vec![0; N * 4]))
 +            .collect();
 +        let form = ExtendedRange::Planes { srgb: false };
@@ -6673,19 +6814,57 @@ index 0000000000000000000000000000000000000000..434d1653fee4d796b437a2445ee6df08
 +                },
 +            ] {
 +                let d = descriptor;
-+                let target = if public {
-+                    device.new_texture(&d, Some(1))
-+                } else {
-+                    device.texture_answered(
-+                        &d,
-+                        Reach::Index(Some(1)),
-+                        Source::Plain,
-+                        None,
-+                        None,
-+                        true,
-+                    )
++                let mut heap_case = None;
++                let target = if heap_test {
++                let fit = device.heap_texture_size_and_align(&d).expect("pair size");
++                let (shape,plan,usage) = device.prepare(&d).expect("pair plan");
++                let (rgb,alpha) = split_heap_plans(core,&d,&shape,usage,plan).expect("heap plans");
++                let (req,dedicated,at) = split_heap_requirements(core,&d,&shape,&rgb,&alpha);
++                assert_eq!(fit,heap_fit(core,&d,MemoryClass::Private,&req,dedicated).unwrap());
++                let (r,_)=image_requirements(core,&d,&shape,&rgb);
++                let (a,_)=image_requirements(core,&d,&shape,&alpha);
++                assert!(at>=r.size && at.is_multiple_of(a.alignment) && at+a.size<=fit.size);
++                let nd = TextureDescriptor {pixel_format:PixelFormat::RGBA8Unorm, usage:TextureUsage::RENDER_TARGET,..d};
++                let nf=device.heap_texture_size_and_align(&nd).expect("neighbour fit");
++                let next=fit.size.next_multiple_of(nf.align);
++                let base=65536_u64.next_multiple_of(fit.align.max(nf.align));
++                let block=device.take_block(MemoryClass::Private,base+next+nf.size).expect("heap block");
++                let heap=HeapRange{block:block.id,offset:base,len:next+nf.size};
++                let gauges=core.counters.gauges();
++                for bad in [HeapRange{len:fit.size-1,..heap}, HeapRange{offset:base+1,..heap}] {
++                    assert!(matches!(device.new_heap_texture(&d,Some(1),bad,0),Err(Error::Refused(Refusal::HeapTexturePlace{..}))));
 +                }
-+                .expect("render storage pair");
++                assert_eq!(core.counters.gauges().textures,gauges.textures);
++                assert_eq!(core.counters.gauges().descriptor_slots,gauges.descriptor_slots);
++                let target=device.new_heap_texture(&d,Some(1),heap,0).expect("first pair");
++                let alias=device.new_heap_texture(&d,Some(2),heap,0).expect("alias pair");
++                let neighbour=device.new_heap_texture_for_views(&nd,heap,next).expect("neighbour");
++                assert!(target.inner.placement().unwrap().linked());
++                assert!(alias.inner.placement().unwrap().unmoved());
++                assert!(!neighbour.inner.placement().unwrap().linked());
++                assert_eq!(target.inner.imaged().bytes,r.size);
++                assert_eq!(target.inner.imaged().plane.as_ref().unwrap().bytes,a.size);
++                println!("{name}: heap fit={fit:?}, rgb={} alpha={} at={at}, base={base}, neighbour={next}",r.size,a.size);
++                // A buffer overlapping only alpha must link to both pairs;
++                // a placement covering just RGB would miss this alias.
++                let alpha_alias=device.new_heap_buffer(heap,at,a.size).expect("alpha-only alias");
++                assert_eq!(target.inner.placement().unwrap().links(),2);
++                assert_eq!(alias.inner.placement().unwrap().links(),2);
++                heap_case=Some((block,alias,neighbour,alpha_alias));
++                Ok(target)
++            } else if public {
++                device.new_texture(&d, Some(1))
++            } else {
++                device.texture_answered(
++                    &d,
++                    Reach::Index(Some(1)),
++                    Source::Plain,
++                    None,
++                    None,
++                    true,
++                )
++            }
++            .expect("render storage pair");
 +                assert!(target.split_storage_read_write());
 +                assert_eq!(target.descriptor().usage, d.usage);
 +                let image = target.inner.imaged();
@@ -6701,13 +6880,31 @@ index 0000000000000000000000000000000000000000..434d1653fee4d796b437a2445ee6df08
 +                let cmd = queue.command_buffer().expect("command");
 +                let clear = [0.0, 1.0, -0.5, 1.0];
 +                let before = device.counters().metrics();
-+                for phase in 0..5 {
-+                    if phase == 1 || phase == 4 {
++                for phase in 0..phases {
++                    let target = if phase == 5 || phase == 6 {
++                        &heap_case.as_ref().unwrap().1
++                    } else {
++                        &target
++                    };
++                    let phase_clear = match phase {
++                        5 => [1., 0., 0.5, 0.25],
++                        7 => [0.5, -0.5, 1., 0.75],
++                        9 => [-0.5, 0.5, 0., 0.5],
++                        _ => clear,
++                    };
++                    if phase == 9 {
++                        let alpha_alias = &heap_case.as_ref().unwrap().3;
++                        let mut b = cmd.blit_command_encoder().expect("alpha alias blit");
++                        b.fill_buffer(alpha_alias, 0..alpha_alias.length(), 0x3c)
++                            .expect("overwrite alpha memory");
++                        b.end_encoding();
++                    }
++                    if matches!(phase, 1 | 4 | 6 | 8 | 10) {
 +                        let mut e = cmd
 +                            .compute_command_encoder(DispatchType::Serial)
 +                            .expect("compute");
 +                        e.set_compute_pipeline_state(&rw).unwrap();
-+                        e.set_texture(Some(&target), 0).unwrap();
++                        e.set_texture(Some(target), 0).unwrap();
 +                        e.dispatch_threads([W + 3, H + 1, 1], [8, 8, 1])
 +                            .expect("read_write");
 +                        e.end_encoding();
@@ -6715,12 +6912,25 @@ index 0000000000000000000000000000000000000000..434d1653fee4d796b437a2445ee6df08
 +                        let mut pass = RenderPassDescriptor::default();
 +                        let a = &mut pass.color_attachments[0];
 +                        a.texture = Some(target.clone());
-+                        a.load_action = if phase == 0 {
++                        a.load_action = if matches!(phase, 0 | 5 | 7 | 9) {
 +                            LoadAction::Clear
 +                        } else {
 +                            LoadAction::Load
 +                        };
-+                        a.clear_color = ClearColor::new(clear[0], clear[1], clear[2], clear[3]);
++                        a.clear_color = ClearColor::new(
++                            phase_clear[0],
++                            phase_clear[1],
++                            phase_clear[2],
++                            phase_clear[3],
++                        );
++                        if phase == 0 {
++                            if let Some((_, _, neighbour, _)) = &heap_case {
++                                let n = &mut pass.color_attachments[1];
++                                n.texture = Some(neighbour.clone());
++                                n.load_action = LoadAction::Clear;
++                                n.clear_color = ClearColor::new(1., 0., 1., 1.);
++                            }
++                        }
 +                        let mut e = cmd.render_command_encoder(&pass).expect("render");
 +                        if phase == 3 {
 +                            e.set_render_pipeline_state(&fetch).expect("fetch");
@@ -6735,7 +6945,7 @@ index 0000000000000000000000000000000000000000..434d1653fee4d796b437a2445ee6df08
 +                        .compute_command_encoder(DispatchType::Serial)
 +                        .expect("sample");
 +                    e.set_compute_pipeline_state(&reader).unwrap();
-+                    e.set_texture(Some(&target), 0).unwrap();
++                    e.set_texture(Some(target), 0).unwrap();
 +                    e.set_buffer(Some(&outs[phase]), 0, 0).unwrap();
 +                    e.set_buffer(Some(&coords), 0, 1).unwrap();
 +                    e.dispatch_threads([N as u32, 1, 1], [32, 1, 1])
@@ -6743,7 +6953,7 @@ index 0000000000000000000000000000000000000000..434d1653fee4d796b437a2445ee6df08
 +                    e.end_encoding();
 +                    let mut b = cmd.blit_command_encoder().expect("blit");
 +                    b.copy_from_texture_to_buffer(
-+                        &target,
++                        target,
 +                        crate::TexturePlace::default(),
 +                        [W, H, 1],
 +                        &raws[phase],
@@ -6756,14 +6966,48 @@ index 0000000000000000000000000000000000000000..434d1653fee4d796b437a2445ee6df08
 +                    .expect("raw RGB");
 +                    b.end_encoding();
 +                }
++                if let Some((_, _, neighbour, _)) = &heap_case {
++                    let mut b = cmd.blit_command_encoder().expect("neighbour blit");
++                    b.copy_from_texture_to_buffer(
++                        neighbour,
++                        crate::TexturePlace::default(),
++                        [W, H, 1],
++                        &neighbour_out,
++                        crate::BufferLayout {
++                            offset: 0,
++                            bytes_per_row: (4 * W) as u64,
++                            bytes_per_image: 0,
++                        },
++                    )
++                    .expect("neighbour read");
++                    b.end_encoding();
++                }
 +                drop(target);
 +                run(name, &cmd);
++                if heap_test {
++                    let moves = device.counters().metrics().heap_moves - before.heap_moves;
++                    assert_eq!(
++                        moves, 6,
++                        "{name}: three handovers, two physical images each"
++                    );
++                    let bytes = unsafe {
++                        std::slice::from_raw_parts(
++                            neighbour_out.contents().unwrap().as_ptr(),
++                            N * 4,
++                        )
++                    };
++                    assert!(
++                        bytes.chunks_exact(4).all(|p| p == [255, 0, 255, 255]),
++                        "neighbour changed"
++                    );
++                    println!("{name}: heap alias handovers={moves}; neighbour unchanged");
++                }
 +                assert_eq!(
 +                    device.counters().metrics().two_plane_launches - before.two_plane_launches,
-+                    7
++                    if heap_test { 16 } else { 7 }
 +                );
-+                let mut observed = vec![vec![[0u32; 4]; N]; 5];
-+                for phase in 0..5 {
++                let mut observed = vec![vec![[0u32; 4]; N]; phases];
++                for phase in 0..phases {
 +                    let rgb = unsafe {
 +                        std::slice::from_raw_parts(
 +                            raws[phase].contents().unwrap().as_ptr(),
@@ -6802,7 +7046,10 @@ index 0000000000000000000000000000000000000000..434d1653fee4d796b437a2445ee6df08
 +                        };
 +                        let want = match phase {
 +                            0 => encode(clear.map(|v| v as f32)),
-+                            1 | 4 => {
++                            5 => encode([1., 0., 0.5, 0.25]),
++                            7 => encode([0.5, -0.5, 1., 0.75]),
++                            9 => encode([-0.5, 0.5, 0., 0.5]),
++                            1 | 4 | 6 | 8 | 10 => {
 +                                let v = std::array::from_fn::<_, 4, _>(|c| {
 +                                    narrow(form.read_value(prior[c], c == 3).unwrap(), half)
 +                                });
@@ -6837,6 +7084,11 @@ index 0000000000000000000000000000000000000000..434d1653fee4d796b437a2445ee6df08
 +                    }
 +                }
 +                drop(cmd);
++                if let Some((block, alias, neighbour, alpha_alias)) = heap_case {
++                    drop((alias, neighbour, alpha_alias));
++                    retired();
++                    device.release_block(block).expect("heap release");
++                }
 +                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
 +                while core.counters.gauges().textures != 0
 +                    && std::time::Instant::now() < deadline
@@ -6846,9 +7098,9 @@ index 0000000000000000000000000000000000000000..434d1653fee4d796b437a2445ee6df08
 +                assert_eq!(core.counters.gauges().textures, 0);
 +                assert_eq!(core.counters.gauges().descriptor_slots, 0);
 +                println!(
-+                    "{name}: public={public} half={half} usage={:?}: five render/RW snapshots, two ordered fetch draws, {} pixels checked",
++                    "{name}: public={public} half={half} usage={:?}: heap={heap_test} {phases} render/RW snapshots, two ordered fetch draws, {} pixels checked",
 +                    d.usage,
-+                    5 * N
++                    phases * N
 +                );
 +            }
 +        }

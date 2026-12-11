@@ -323,3 +323,17 @@ ordinary and the test uses its internal paired allocation.
 This regression qualifies dynamic ordered local reads and
 standalone optimal images only, not heap aliasing or the
 legacy sampled attachment-feedback path.
+
+### Placed Private renderable heap read_write
+
+Use M2V_ENABLE_XR10_READ_WRITE=1 and M2V_ENABLE_XR10_HEAP_STORAGE=1
+with the same AIR fixtures and validation environment as the
+standalone renderable regression:
+
+    ./runtime-test split_storage_heap_read_write_transitions --nocapture --test-threads=1
+
+Require actual heap allocation at all three logged extents and
+four executed 8x8 cases, eleven snapshots per case, six physical
+alias moves, unchanged neighbour, alpha-only alias tracking and
+resource retirement. Off switch skips the new heap execution.
+The standalone render allocation switch is independent.

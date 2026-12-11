@@ -1507,3 +1507,73 @@ physical plans, disjoint ranges, placement and alias transitions.
 Then validate actual guest shaders, including the independent
 RenderTarget-only storage refusal. The ordered local-read proof
 does not qualify legacy sampled framebuffer fetch.
+
+### CP2: placed Private heap XR10 read_write
+
+Added independent M2V_ENABLE_XR10_HEAP_STORAGE=1 for the exact
+previously qualified render/storage usages of indexed Private
+RGB10A82PXR10. The size/alignment answer and indexed heap allocation
+select the same paired optimal plans, with the same ordered-local-
+read and physical format checks. Combine the memory type masks,
+both dedicated-allocation requirements and both alignments;
+alpha starts after the RGB requirements rounded to alpha alignment
+and buffer/image granularity. Preflight the complete pair against
+the heap and block before making either image. Only actual runtime
+Private heap blocks qualify. Existing ordinary, view-only,
+Shared, imported and unsupported heap paths are not enabled
+for paired RW. The existing heap placement spans both physical
+images, and its alias moves already transition both from UNDEFINED
+to the common GENERAL home. The RW dispatch additionally requires
+a real tracked placement and the heap opt-in; the Android app
+does not yet set the three new RW/render/heap switches.
+The view-only allocation path remains ordinary; the heap size
+answer is selected by descriptor, not by an index, so it reserves
+the paired requirements for candidate descriptors.
+
+Generalized split_storage_render_read_write_transitions for
+split_storage_heap_read_write_transitions. The latter uses the
+public heap API, a nonzero heap offset, two pairs at the same
+placement, a non-overlapping RGBA8 neighbour, and a buffer
+overlapping alpha alone. Reject undersized and misaligned ranges
+before any texture/descriptor gauge changes. Require exact
+physical requirement sizes, links covering the alpha-only
+overlap and no link to the neighbour. With both numeric types
+and both eligible usages, run eleven render/RW snapshots
+including two ordered framebuffer-fetch draws, full pair
+handovers A->B->A, then a buffer overwrite of alpha memory,
+full clear and RW of A again. Require exactly six physical
+heap moves (three handovers), unchanged magenta neighbour,
+16 paired dispatches per case, expected RGB/alpha codes,
+and retired resource gauges. This does not claim that aliased
+contents survive a handover; each reused pair is initialized
+before its next RW. Releasing all resources and the heap block
+is checked.
+
+On S23 Ultra/Adreno 740, actual allocation/retirement succeeded
+for all three heap extents seen in the test3 guest log:
+492x198 size 544768/align4096/alpha offset430080;
+36x36 size24576/align4096/alpha offset16384;
+420x18 size77824/align4096/alpha offset61440.
+Both ICDs gave the same answers. No full-size dispatch or guest
+bridge replay was performed for these extents.
+The smaller 8x8 pair uses 8192 bytes, align64, each plane4096.
+v1 full pair alias test: old4/4, new3/3 runs.
+v2 alpha-only overlap and logged extent allocations: old3/3,
+new2/2 runs; each has four actual cases, 704 snapshots' texels
+per case, neighbour also checked. All earlier regression groups
+passed in the v2 matrix on both drivers (9/9 each: standalone
+render/RW, native write/RW, four Shared cases, two ordered
+render cases). v3 final avoids duplicate plan query on successful
+size queries; one complete heap test per driver passed.
+Validation enabled, sync requested, no TU_DEBUG, no reported
+validation errors. ARM64 test and non-test builds and exact
+patch replay pass. Logs: split-storage/turnip2632-test/heap-rw-v*.
+The earlier intermittent RGB/RGBA failures are not resolved
+by this result. ADB was disconnected; tests ran under Termux.
+No APK or guest modifications.
+
+Next: validate the guest bridge's size query and allocation
+descriptor consistency, activate the narrowly qualified switches
+in a local test APK on the previous driver, and inspect live
+backdrop shader logs. The independent RenderTarget-only slot
+refusal and legacy sampled framebuffer feedback remain open.
