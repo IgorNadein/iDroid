@@ -1294,3 +1294,76 @@ Prior test2 APK preserved in build/apk-backups/idroid-0.1-s23-test2.apk.
 Candidate at build/apk/idroid.apk, not installed or booted in this
 work unit. The live test2 session was not stopped, and guest data
 was not modified. Private logs remain on the device, not in Git.
+
+### CP2: paired XR10 storage read_write lowering
+
+Test3 was installed with adb install -r on 2026-12-11 at 02:13:50
+local time; app UID and files/root remained present. The live logs
+of the next boot established the real backdrop_capture_compute_tile_lph
+requirements: slot 1 is access=ReadWrite, storage_read=true,
+formatless=true, unbound=false. Its descriptor is Private 2D
+RGB10A82PXR10, one mip/layer/sample, default swizzle, usage
+ShaderRead | RenderTarget | BlockWritesOnly. Both own-image
+(1216x2560) and heap images (492x198, 36x36, 420x18) occur.
+A separate refusal was slot 0's RenderTarget-only usage. The
+test3 Private write-only gate does not cover these resources.
+510 completion records were reported, none with GPU timestamps.
+SurfaceBlock refusals were the 3/4 scalar-count request rather
+than the 8/5 surface-RAM path. The earlier guest SIGKILLs have
+not been attributed to a definite cause. Logs remain local.
+
+Implemented a separate opt-in LoweringInputs.split_storage_read_writes
+variant with distinct persistent key (the original write-only variant
+is unchanged). The static 2D level-zero read_write slot uses
+formatless storage loads of both actual UNORM images. Check the
+profile's descriptor capacity and storage/read/write feature bits
+for A2R10G10B10_UNORM_PACK32 and R8_UNORM. Both images are loaded
+only inside the live-slot and joint extent guards; nil or either
+plane out of range yields zero. Combine RGB and the alpha red lane,
+recover integer codes by rounding, use the existing XR
+code-to-value conversion (including half narrowing), and reuse
+the paired write implementation. No atomics, level views, explicit
+sampler addressing or device-coherent variant enabled. This
+translator work is not yet a runtime allocation/dispatch change.
+
+Host translator tests executed with llvm-as-22 and spirv-val:
+split_xr_storage group 3/3, and function_keys_cover_their_inputs
+passed. New interpreter case covers all 1024 RGB codes, all 256
+alpha bytes, float/half, a narrower alpha plane and nil, with
+same-slot read/write and ordinary output. The real saved Lavapipe
+profile properly refused the unsupported RGB storage format;
+use the saved AMD 780M RADV profile for positive tests. Removing
+the alpha format's actual storage-read bit is a negative control.
+The compiled SPIR-V also passes validation. A first invocation
+without the explicit LLVM executable was a skip, not a pass.
+
+Queried the actual two Turnip ICDs using vulkaninfo: 26.0.6 and
+26.3.2 both report shaderStorageImageReadWithoutFormat=true and
+read/write-without-format and storage-image bits for both required
+physical formats. Added authored float and half AIR fixtures
+s23_split_read_write_{float,half}.ll and hardware regression
+translated_split_storage_read_write_gpu. The raw Vulkan diagnostic
+uses actual runtime images, descriptors and linked AIR pipelines,
+dedicated memory, initial codes (384,894,129; alpha 255), and
+transforms (0,1,-0.5,1) to (1,-0.5,0,0.25). Oversized dispatch
+and 4 matched/narrow-RGB/narrow-alpha/nil cases per numeric type.
+Exact raw RGB/alpha comparisons and zero retirement gauges.
+Both ICDs' first runs passed 8/8; three runs per ICD yielded 2/3
+complete successful runs each (23/24 individual configurations
+per ICD). Old failure: half RGB width31/alpha32, 217 zero words.
+New failure: same configuration, 496 words c0000000 instead of
+37e20580. Alpha matched, no VUID/synchronization errors reported.
+These are consistent with the previously reproduced intermittent
+RGB faults; the cause in this test has not independently been
+localized. No UBWC override. Actual linked modules from the phone
+pass spirv-val --target-env vulkan1.3. Tests were under Termux UID,
+not a new app installation. Logs in split-storage/turnip2632-test
+rw-v1-* and readwrite-formats-*; original app untouched.
+
+Next: connect the new variant to native compute binding and hazards
+with per-plane read capability, qualify GENERAL-home storage +
+render attachments and feedback, heap size/alignment/aliasing,
+and then the actual backdrop kernel. The other slot's usage
+refusal needs its own semantic investigation. Do not blanket-
+enable RenderTarget or heap storage to get past the refusal.
+No new APK, production gate remains unchanged.

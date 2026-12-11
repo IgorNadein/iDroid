@@ -267,3 +267,23 @@ host-page import and completion machinery, not a guest compute
 dispatch. The runtime regression
 linear_alignment_queries_depth_and_stencil_aspects also checks
 the startup alignment queries.
+
+### Paired storage read_write (translator qualification)
+
+The two new authored AIR fixtures read RGB and alpha from the same
+static storage slot, transform the four values, and write both
+planes. The runtime binding gate is unchanged. For the raw hardware
+test, assemble the two public engine fixtures to bitcode with the
+same stem, then use the existing explicit loader/ICD/validation
+environment and M2V_TEST_SPLIT_AIR_DIR:
+
+    ./runtime-test translated_split_storage_read_write_gpu --nocapture --test-threads=1
+
+The test covers float/half, asymmetric image extents and nil;
+eight actual dispatch configurations are required, not a skip.
+M2V_TEST_SPLIT_SPIRV_DIR optionally retains the two linked modules.
+The CPU interpreter test split_xr_storage_read_write_matches_reference_and_guards
+covers the entire RGB and alpha code domains. Intermittent RGB
+corruption remains on both tested Turnip versions, as documented
+in the roadmap. This is not a qualification of render-target,
+heap or live guest read_write.

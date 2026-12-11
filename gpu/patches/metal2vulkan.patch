@@ -4078,10 +4078,80 @@ index 47268a5bb07d76ff5cb27863a017af08e50b59a1..602572d557df20360be685c911adb8e5
      /// in two planes, each at its texture's index, where the device holds the array
      /// (`DeviceProfile::second_planes`).
 diff --git a/crates/metal2vulkan/src/lower/texture/emit.rs b/crates/metal2vulkan/src/lower/texture/emit.rs
-index d6adb567f1905fc7349fae34ba7e7b3b039df9ad..9dbbca5674b98b07bc8637fb0c9963cde88c3983 100644
+index d6adb567f1905fc7349fae34ba7e7b3b039df9ad..00f33c7b93426920e792c1cb3b3c63f01eaaff4e 100644
 --- a/crates/metal2vulkan/src/lower/texture/emit.rs
 +++ b/crates/metal2vulkan/src/lower/texture/emit.rs
-@@ -1860,6 +1860,48 @@ fn write(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>, w: &Write) -> BResul
+@@ -1444,12 +1444,69 @@ struct ReadTexel {
+ }
+ 
+ fn read(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>, r: &Read) -> BResult<SValue> {
++    if r.split_storage {
++        let texel = read_split_storage(cx, fb, r)?;
++        return with_word(cx, fb, &r.result, texel, None);
++    }
+     let ReadTexel { texel, live } = read_texel(cx, fb, r)?;
+     let texel = live_or_zero(fb, live, texel)?;
+     // `{T, i8}`: the status word is 0, Metal's for a resident access.
+     with_word(cx, fb, &r.result, texel, None)
+ }
+ 
++/// A paired XR10 storage load. Only a live slot with coordinates inside
++/// *both* images produces a texel; otherwise return Metal's zero texel,
++/// not the extended-range value of raw code zero.
++fn read_split_storage(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>, r: &Read) -> BResult<SValue> {
++    use crate::spirv::builder::constructs::Merged;
++    let ImageRef::Slot(index) = r.image else {
++        return Err(cx.fail("split storage read without static slot"));
++    };
++    let (element, _) = identity_id(cx, fb, index)?;
++    let zero = u32s(fb, 1, 0)?;
++    let present = fb.binary(BinOp::INotEqual, element, zero)?;
++    let empty = f32s(fb, 4, 0.)?;
++    let then: ArmFn<'_, EmitCx<'_>> = Box::new(move |fb, cx| {
++        let Loaded { decl, img, .. } = image(cx, fb, &r.image, None)?;
++        let coord = coordinate(cx, fb, &decl, &r.at)?;
++        let alpha = super::planes::storage_image(cx, fb, index)?;
++        let rgb_size = fb.query(ImageQuery::Size, img)?;
++        let a_size = fb.query(ImageQuery::Size, alpha)?;
++        let rgb_in = fb.binary(BinOp::ULessThan, coord, rgb_size)?;
++        let a_in = fb.binary(BinOp::ULessThan, coord, a_size)?;
++        let rgb_in = fb.unary(UnOp::All, rgb_in)?;
++        let a_in = fb.unary(UnOp::All, a_in)?;
++        let inb = fb.binary(BinOp::LogicalAnd, rgb_in, a_in)?;
++        let mem = texel_memory(cx, fb, &r.image, r.coherent)?;
++        let load: ArmFn<'_, ()> = Box::new(move |fb, _| {
++            let rgb = fb.read(img, coord, &ImageOperands::default(), mem)?;
++            let a = fb.read(alpha, coord, &ImageOperands::default(), mem)?;
++            let texel = fb.vector_shuffle(rgb, a, &[0, 1, 2, 4])?;
++            let scale = f32s(fb, 4, 1023.)?;
++            let alpha_scale = f32s(fb, 4, 255.)?;
++            let scale = fb.vector_shuffle(scale, alpha_scale, &[0,1,2,4])?;
++            let scaled = fb.binary(BinOp::FMul, texel, scale)?;
++            let codes = fb.glsl(GlslOp::RoundEven, &[scaled])?;
++            let uint = fb.module().ty(SType::Int { width: 32, signed: false })?;
++            let uint4 = vec(fb, uint, 4)?;
++            let codes = fb.convert(ConvOp::ConvertFToU, codes, uint4)?;
++            let value = crate::lower::arith::extended_range::value_of_codes(
++                fb, crate::metal::format::ExtendedRange::Planes { srgb: false },
++                codes, r.texel.conv == TexelConv::F16)?;
++            Ok(ArmEnd::FallThrough(vec![value]))
++        });
++        let zero: ArmFn<'_, ()> = Box::new(move |_, _| Ok(ArmEnd::FallThrough(vec![empty])));
++        let Merged(values) = fb.if_(&mut (), inb, load, Some(zero))?;
++        Ok(ArmEnd::FallThrough(values))
++    });
++    let other: ArmFn<'_, EmitCx<'_>> = Box::new(move |_, _| Ok(ArmEnd::FallThrough(vec![empty])));
++    let Merged(values) = fb.if_(cx, present, then, Some(other))?;
++    match values[..] {
++        [value] => Ok(value),
++        _ => Err(cx.fail("split storage load without merged texel")),
++    }
++}
++
+ /// [`read`]'s texel ([`ReadTexel`]).
+ /// Under the identity domains, read `r` of a sampled cube or cube array slot, a depth one's
+ /// included, whose element `img` (declared `decl`) is the texture's cube view
+@@ -1860,6 +1917,48 @@ fn write(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>, w: &Write) -> BResul
      };
      let coord = volume.map_or(coord, |(at, _)| at);
      let v = cx.operand(fb, w.value)?;
@@ -4131,10 +4201,28 @@ index d6adb567f1905fc7349fae34ba7e7b3b039df9ad..9dbbca5674b98b07bc8637fb0c9963cd
      let texel = match w.extended {
          Some(form) => crate::lower::arith::extended_range::encode(fb, form, v)?,
 diff --git a/crates/metal2vulkan/src/lower/texture/mod.rs b/crates/metal2vulkan/src/lower/texture/mod.rs
-index cb69d09e7235848f934ee9c5fdf731b4eff753d6..91111aae8b75910dc6a51bfc12a25f4ea5197fde 100644
+index cb69d09e7235848f934ee9c5fdf731b4eff753d6..f631008d27911c4727e6947ad0afec131bb75e06 100644
 --- a/crates/metal2vulkan/src/lower/texture/mod.rs
 +++ b/crates/metal2vulkan/src/lower/texture/mod.rs
-@@ -434,6 +434,8 @@ pub struct Write {
+@@ -317,6 +317,8 @@ pub struct Read {
+     /// format from its UNORM alias and decodes them by the device's transfer
+     /// (`emit::srgb_texel`).
+     pub srgb_codes: bool,
++    /// Read the two physical XR10 storage images, not a sampled alias.
++    pub split_storage: bool,
+     /// The slot's variant binds a texture of this extended-range format: the read decodes the
+     /// raw texel ([`extended_range::decode`](crate::lower::arith::extended_range::decode)), and
+     /// selects Metal's out-of-bounds texel (zero, alpha the format's) in the shader.
+@@ -335,7 +337,7 @@ pub struct Read {
+ /// shift and two masks, with their constants); and a `half` texel's exact rounding, or an sRGB
+ /// texel's raw decode.
+ fn read_words(r: &Read) -> u32 {
+-    64 + if r.checked() { 80 } else { 0 }
++    64 + if r.split_storage { 192 } else { 0 } + if r.checked() { 80 } else { 0 }
+         + if r.alpha { 12 } else { 0 }
+         + if r.level_views { 48 } else { 0 }
+         + if r.image.heap() { 32 } else { 0 }
+@@ -434,6 +436,8 @@ pub struct Write {
      /// The slot's variant binds a texture of this extended-range format: the write encodes the
      /// raw texel ([`extended_range::encode`](crate::lower::arith::extended_range::encode)).
      pub extended: Option<crate::metal::format::ExtendedRange>,
@@ -4143,7 +4231,7 @@ index cb69d09e7235848f934ee9c5fdf731b4eff753d6..91111aae8b75910dc6a51bfc12a25f4e
      /// The slot's storage class ([`storage_class`]): a converting one moves or encodes the
      /// written channels (`RotateArgb`'s rotation, `SrgbEncode`'s codes).
      pub class: StorageImageClass,
-@@ -811,6 +813,7 @@ impl TextureStrategy {
+@@ -811,6 +815,7 @@ impl TextureStrategy {
  pub struct TexturePlan {
      /// Every texture slot the function uses, by slot index.
      pub slots: BTreeMap<u32, SlotPlan>,
@@ -4151,7 +4239,7 @@ index cb69d09e7235848f934ee9c5fdf731b4eff753d6..91111aae8b75910dc6a51bfc12a25f4e
      /// The texture slots a fragment function reads only at the fragment's own pixel that it
      /// reads in place where its resource ID's low word says so (`LoweringInputs::input_attachments`,
      /// `fragment::input`), by slot index: the colors whose input attachments the word may name,
-@@ -873,6 +876,7 @@ pub struct Declared {
+@@ -873,6 +878,7 @@ pub struct Declared {
      /// The second-plane array, where the function reads a texture held as its planes
      /// (`planes::declare`).
      pub planes: Option<GlobalId>,
@@ -4159,7 +4247,7 @@ index cb69d09e7235848f934ee9c5fdf731b4eff753d6..91111aae8b75910dc6a51bfc12a25f4e
      /// The arrays and routines of the texture buffers held as words (`words`).
      pub words: words::WordsDecl,
      /// The input attachment of each color the function reads in place, by color
-@@ -922,6 +926,9 @@ pub fn declare(
+@@ -922,6 +928,9 @@ pub fn declare(
      {
          d.planes = Some(planes::declare(mb, plan.stage)?);
      }
@@ -4169,22 +4257,33 @@ index cb69d09e7235848f934ee9c5fdf731b4eff753d6..91111aae8b75910dc6a51bfc12a25f4e
      // And each sampled slot's class (`sampler::IdentitySampling`), which no read declares.
      for i in plan.families.sampler.identity.values() {
          if let std::collections::btree_map::Entry::Vacant(e) = d.heap.entry(i.class) {
-@@ -1777,6 +1784,14 @@ fn select_image(
+@@ -1777,6 +1786,18 @@ fn select_image(
          }
          _ => None,
      };
 +    if let ImageRef::Slot(index) = image {
-+        if cx.inputs.split_storage_writes.contains(&slot_of(cx, index)?.slot)
-+            && !matches!(t.op, TexOp::Write)
++        let slot = slot_of(cx, index)?.slot;
++        let write_only = cx.inputs.split_storage_writes.contains(&slot);
++        let read_write = cx.inputs.split_storage_read_writes.contains(&slot);
++        if (write_only && read_write)
++            || (write_only && !matches!(t.op, TexOp::Write))
++            || (read_write && !matches!(t.op, TexOp::Read | TexOp::Write))
 +        {
-+            // The first variant has no storage reads, atomics or queries.
++            // No atomics, queries or other shapes on the paired path yet.
 +            return Err(refuse());
 +        }
 +    }
      observe(cx, image, shape, texel.map(|(_, c)| c))?;
      if let Some(form) = extended_range(cx, image)? {
          // Metal binds an extended-range texture only to a `float` or `half` parameter; a read or
-@@ -1815,6 +1830,9 @@ fn device_coherent(
+@@ -1811,10 +1832,16 @@ fn device_coherent(
+     let coherence = crate::lower::sync::memory_model::coherent_access(cx);
+     match s {
+         TextureStrategy::Read(mut r) => {
++            if r.split_storage {
++                return Err(refuse());
++            }
+             r.coherent = Some(coherence);
              Ok(TextureStrategy::Read(r))
          }
          TextureStrategy::Write(mut w) => {
@@ -4194,14 +4293,75 @@ index cb69d09e7235848f934ee9c5fdf731b4eff753d6..91111aae8b75910dc6a51bfc12a25f4e
              w.coherent = Some(coherence);
              Ok(TextureStrategy::Write(w))
          }
-@@ -2237,6 +2255,25 @@ fn select_write(
+@@ -1975,6 +2002,28 @@ fn select_read(
+     // An extended-range texel is decoded from its raw code, so the device's out-of-bounds texel
+     // (raw zero) is not Metal's (zero, measured): the shader selects it.
+     let extended = extended_range(cx, image)?;
++    let split_storage = if let ImageRef::Slot(index) = image {
++        let s = slot_of(cx, index)?;
++        if cx.inputs.split_storage_read_writes.contains(&s.slot) {
++            if s.access != AbiAccess::ReadWrite || !storage
++                || shape.dim != ImageDim::D2 || shape.array || shape.ms
++                || level.is_some() || sample.is_some() || through.is_some()
++                || texel.lanes != 4 || !float || extended.is_some()
++                || !split_read_write_supported(cx)
++                || cx.inputs.storage_images.contains_key(&s.slot)
++                || cx.inputs.srgb_storage.contains(&s.slot)
++            {
++                return Err(refuse());
++            }
++            cx.families.texture.split_storage.insert(index);
++            cx.families.arith.converts(crate::metal::format::ExtendedRange::Planes { srgb: false });
++            true
++        } else {
++            false
++        }
++    } else {
++        false
++    };
+     // A slot's read that samples its cube element is clamped by the sample, never left to the
+     // device's robustness.
+     let cube_element =
+@@ -2061,6 +2110,7 @@ fn select_read(
+         alpha,
+         through,
+         srgb_codes,
++        split_storage,
+         extended,
+         coherent: None,
+     })
+@@ -2212,6 +2262,20 @@ fn slot_of<'a>(cx: &'a SelectCx<'_>, index: u32) -> Result<&'a SlotPlan, Error>
+         .ok_or_else(|| cx.invariant("an unplanned texture slot"))
+ }
+ 
++/// A paired read_write variant must have valid formatless accesses on
++/// both actual storage formats, not merely a generic device feature.
++fn split_read_write_supported(cx: &SelectCx<'_>) -> bool {
++    use crate::device::FormatUsage;
++    cx.profile.second_plane_storage()
++        && cx.profile.accesses_without_format(true, true)
++        && [crate::vk::Format::A2R10G10B10_UNORM_PACK32, crate::vk::Format::R8_UNORM]
++            .into_iter().all(|format| {
++                [FormatUsage::StorageImage, FormatUsage::StorageImageReadWithoutFormat,
++                    FormatUsage::StorageImageWriteWithoutFormat]
++                    .into_iter().all(|usage| cx.profile.supports_format(format, usage))
++            })
++}
++
+ fn select_write(
+     cx: &mut SelectCx<'_>,
+     ops: &Operands<'_>,
+@@ -2237,6 +2301,28 @@ fn select_write(
      let guard = slot::write_guard(cx, shape.dim == ImageDim::Buffer);
      let extended = extended_range(cx, image)?;
      let class = storage_class(cx, image)?;
 +    let split_storage = if let ImageRef::Slot(index) = image {
 +        let s = slot_of(cx, index)?;
-+        if cx.inputs.split_storage_writes.contains(&s.slot) {
-+            if s.access != AbiAccess::Write || shape.dim != ImageDim::D2
++        let read_write = cx.inputs.split_storage_read_writes.contains(&s.slot);
++        if read_write || cx.inputs.split_storage_writes.contains(&s.slot) {
++            if s.access != if read_write { AbiAccess::ReadWrite } else { AbiAccess::Write }
++                || (read_write && !split_read_write_supported(cx))
++                || shape.dim != ImageDim::D2
 +                || shape.array || shape.ms || level.is_some() || texel.lanes != 4
 +                || !matches!(texel.conv, TexelConv::F16 | TexelConv::F32)
 +                || extended.is_some() || class != StorageImageClass::Identity
@@ -4220,7 +4380,7 @@ index cb69d09e7235848f934ee9c5fdf731b4eff753d6..91111aae8b75910dc6a51bfc12a25f4e
      let half_up = mode_rounded_write(cx, image, (texel, extended.is_some()))?;
      // A constant texel none of whose lanes is a NaN stores none, whatever the device's encoding.
      let nans = !holds_no_nan(cx, value);
-@@ -2263,6 +2300,7 @@ fn select_write(
+@@ -2263,6 +2349,7 @@ fn select_write(
          texel,
          guard,
          extended,
@@ -4268,10 +4428,10 @@ index 134bf8b2ac9dc5b474f9fe5f5592740b6f73bdd8..39302ee9d05dbd98f868847d4791f766
      fb.module().ty(SType::Int {
          width: 32,
 diff --git a/crates/metal2vulkan/src/pipeline/compile/key.rs b/crates/metal2vulkan/src/pipeline/compile/key.rs
-index dcf8d5c1df6d44225caba03355b69ebe15e0a2fd..85cf4b2850c8f6ba68395bd82a8f4729829c5cf4 100644
+index dcf8d5c1df6d44225caba03355b69ebe15e0a2fd..058737579d55cd0d6b594a05be696fb7da5f00c6 100644
 --- a/crates/metal2vulkan/src/pipeline/compile/key.rs
 +++ b/crates/metal2vulkan/src/pipeline/compile/key.rs
-@@ -226,6 +226,10 @@ pub fn function_key(
+@@ -226,6 +226,14 @@ pub fn function_key(
              .bytes(format!("{:?}", inputs.srgb_storage).as_bytes());
      }
      // Appended only when set, as `signed_color_attachments`.
@@ -4279,14 +4439,18 @@ index dcf8d5c1df6d44225caba03355b69ebe15e0a2fd..85cf4b2850c8f6ba68395bd82a8f4729
 +        h.bytes(b"split-storage-writes")
 +            .bytes(format!("{:?}", inputs.split_storage_writes).as_bytes());
 +    }
++    if !inputs.split_storage_read_writes.is_empty() {
++        h.bytes(b"split-storage-read-writes")
++            .bytes(format!("{:?}", inputs.split_storage_read_writes).as_bytes());
++    }
      if !inputs.extended_range.is_empty() {
          h.bytes(b"extended-range")
              .bytes(format!("{:?}", inputs.extended_range).as_bytes());
 diff --git a/crates/metal2vulkan/src/pipeline/compile/tests.rs b/crates/metal2vulkan/src/pipeline/compile/tests.rs
-index 8c376be300bd5d238f6314e1ad13df521cd86277..4cadcdafd4b5d9bc17083303beee4d8054e0bffd 100644
+index 8c376be300bd5d238f6314e1ad13df521cd86277..1218757ff984562336cfabd172ecc6192b094730 100644
 --- a/crates/metal2vulkan/src/pipeline/compile/tests.rs
 +++ b/crates/metal2vulkan/src/pipeline/compile/tests.rs
-@@ -500,6 +500,18 @@ fn function_keys_cover_their_inputs() {
+@@ -500,6 +500,27 @@ fn function_keys_cover_their_inputs() {
      let mut emulated = LoweringInputs::new();
      emulated.emulated_simdgroups = true;
      assert_ne!(with_true, a.function_compile_key(&fd, &emulated));
@@ -4302,22 +4466,32 @@ index 8c376be300bd5d238f6314e1ad13df521cd86277..4cadcdafd4b5d9bc17083303beee4d80
 +    };
 +    assert_ne!(with_true, split(0));
 +    assert_ne!(split(0), split(1));
++    let mut read_write = LoweringInputs::new();
++    read_write.split_storage_read_writes.insert(crate::pipeline::sym::SlotRef {
++        stage: crate::pipeline::sym::Stage::Kernel,
++        class: crate::pipeline::sym::SlotClass::Texture,
++        index: 0,
++    });
++    let rw_key = a.function_compile_key(&fd, &read_write);
++    assert_ne!(rw_key, with_true);
++    assert_ne!(rw_key, split(0));
      // So are the signed-integer color attachments, by attachment.
      let signed = |a_: &[u32]| {
          let mut i = LoweringInputs::new();
-@@ -690,6 +702,7 @@ fn the_inputs_encoding_is_the_earlier_derived_debug() {
+@@ -690,6 +711,8 @@ fn the_inputs_encoding_is_the_earlier_derived_debug() {
                  .replace(", extended_unorm_colors: {}", "")
                  .replace(", chroma_pairs: {}", "")
                  .replace(", chroma_handles: false", "")
 +                .replace(", split_storage_writes: {}", "")
++                .replace(", split_storage_read_writes: {}", "")
                  .replace(", two_plane_slots: {}", "")
                  .replace(", two_plane_handles: false", "")
                  .replace(", input_attachments: {}", ""),
 diff --git a/crates/metal2vulkan/src/pipeline/lower_inputs.rs b/crates/metal2vulkan/src/pipeline/lower_inputs.rs
-index b1d7e69ebbda4ed104f60be6a604b24c85480bf5..6d144a189b9fb70a5f39b3c3a61127c69ec899d5 100644
+index b1d7e69ebbda4ed104f60be6a604b24c85480bf5..72479835c3679375cdb4f32f73ea537f5b862b51 100644
 --- a/crates/metal2vulkan/src/pipeline/lower_inputs.rs
 +++ b/crates/metal2vulkan/src/pipeline/lower_inputs.rs
-@@ -30,6 +30,11 @@ pub struct LoweringInputs {
+@@ -30,6 +30,16 @@ pub struct LoweringInputs {
      /// The representation chosen for each storage texture slot whose format is a variant.
      #[cfg_attr(feature = "serde", serde(with = "crate::pipeline::serde_pairs"))]
      pub storage_images: BTreeMap<SlotRef, StorageImageChoice>,
@@ -4326,14 +4500,19 @@ index b1d7e69ebbda4ed104f60be6a604b24c85480bf5..6d144a189b9fb70a5f39b3c3a61127c6
 +    /// must supply both views; this is not the raw packed extended_range path.
 +    #[cfg_attr(feature = "serde", serde(default))]
 +    pub split_storage_writes: BTreeSet<SlotRef>,
++    /// Explicit paired XR10 storage read_write variant. Both physical UNORM
++    /// images must support formatless reads and writes. Kept distinct from
++    /// the write-only variant so its cache identity and refusals stay intact.
++    #[cfg_attr(feature = "serde", serde(default))]
++    pub split_storage_read_writes: BTreeSet<SlotRef>,
      /// A kernel's simdgroups run in the emulated tier whatever tier the profile's subgroups give
      /// them (`VariantKey::emulated_simdgroups`): the variant a dispatch with a partial simdgroup
      /// runs on. A kernel compiled under it depends on `RuntimeFact::EmulatedSimdgroups`. Only a
 diff --git a/crates/metal2vulkan/src/tests/engine_extended_range.rs b/crates/metal2vulkan/src/tests/engine_extended_range.rs
-index d5e80b66a3f53ef96e97807b8b9383c8e61df177..873ab45385cbe79db09946f62b1a2c5a5989d385 100644
+index d5e80b66a3f53ef96e97807b8b9383c8e61df177..d817b26beb727cf719eaf6a552cc1c02f403f8e8 100644
 --- a/crates/metal2vulkan/src/tests/engine_extended_range.rs
 +++ b/crates/metal2vulkan/src/tests/engine_extended_range.rs
-@@ -391,3 +391,110 @@ fn half_value(bits: u16) -> f32 {
+@@ -391,3 +391,216 @@ fn half_value(bits: u16) -> f32 {
      };
      (sign * magnitude) as f32
  }
@@ -4444,12 +4623,118 @@ index d5e80b66a3f53ef96e97807b8b9383c8e61df177..873ab45385cbe79db09946f62b1a2c5a
 +        }
 +    }
 +}
++
++/// Both images participate in a real read_write slot. Exercise every RGB
++/// code, every alpha byte, half/float, a shorter second plane and nil.
++#[test]
++fn split_xr_storage_read_write_matches_reference_and_guards() {
++    use crate::pipeline::sym::{HandleClass, ImageAccess, ImageDim, ImageHandleClass, SampledType, StorageFormatClass};
++    let p = profile("amd-780m-radv").expect("profile");
++    assert!(p.second_plane_storage());
++    let form = ExtendedRange::Planes { srgb: false };
++    let slot = ResourceSlot {
++        stage: Stage::Kernel,
++        kind: ResourceKind::Heap(HandleClass::SecondPlane(ImageHandleClass {
++            dim: ImageDim::D2, arrayed: false, multisampled: false,
++            sampled_type: SampledType::Float, depth_compare: false,
++            access: ImageAccess::Storage, format: StorageFormatClass::Unknown,
++        })),
++        index: 0,
++    };
++    let codes = |n: u32| [n, (n * 3) % 1024, 1023 - n, n % 256];
++    for half in [false, true] {
++        let v = if half { "<4 x half>" } else { "<4 x float>" };
++        let suffix = if half { "v4f16" } else { "v4f32" };
++        let body = kernel(Source::ReadWrite, half, 0).replace(
++            "  %q = getelementptr",
++            &format!("  call void @air.write_texture_2d.{suffix}(ptr addrspace(1) %t, <2 x i32> %gid, {v} %v, i32 0, i32 3)\n  %q = getelementptr"),
++        );
++        let Some(bc) = assemble("split read write", &body) else { return };
++        let mut inputs = LowerInputs::new();
++        inputs.split_storage_read_writes.insert(SOURCE);
++        let a = validate_entry(&bc, "k", &inputs, &p, "split read_write");
++        assert!(a.interface.descriptors.iter().any(|d| d.slot == slot));
++        let (plan, module) = typed_module_with(&bc, "k", &p, &inputs).expect("split read_write module");
++        let source = image(0, |n| {
++            let c = codes(n);
++            [(c[0] as f32 / 1023.).to_bits(), (c[1] as f32 / 1023.).to_bits(),
++             (c[2] as f32 / 1023.).to_bits(), 0]
++        });
++        let sentinel = [0x3e800000; 4];
++        let dest = image(1, |_| sentinel);
++        let placed = identity_harness::place(&plan, &[source, dest]);
++        let element = placed.base[&0];
++        let expected = |n, lane| {
++            let c: [u32; 4] = codes(n);
++            form.read_value(c[lane], lane == 3).unwrap()
++        };
++        for (width, null) in [(SIDE, false), (SIDE-1, false), (SIDE, true)] {
++            let mut images = placed.images.clone();
++            for e in 0..=element {
++                let mut plane = Image::new(slot, [width, SIDE, 1], 1, 1, 1).at_element(e);
++                for y in 0..SIDE {
++                    for x in 0..width {
++                        let a = (codes(y * SIDE + x)[3] as f32 / 255.).to_bits();
++                        plane.texels[(y * width + x) as usize] = [a, 0, 0, 1f32.to_bits()];
++                    }
++                }
++                images.push(plane);
++            }
++            let mut ids = placed.ids(Stage::Kernel, |i| identity_harness::word(
++                if i == 0 { PixelFormat::RGB10A82PXR10 } else { PixelFormat::RGBA32Float }));
++            if null { ids.insert(SOURCE, 0); }
++            let res = identity_harness::bind(&module, resources(&plan, if half { 8 } else { 16 }, &[]), &ids);
++            let cfg = Config { workgroups: [SIDE, SIDE, 1], ..Config::default() };
++            let (_, result) = run_with_images(&module, &cfg, res, images.clone()).expect("interpreter");
++            let output = result.iter().find(|i| i.slot == identity_harness::texture_slot(&plan, 1) && i.element == placed.base[&1]).expect("output");
++            let rgb = result.iter().find(|i| i.slot == identity_harness::texture_slot(&plan, 0) && i.element == element).expect("RGB");
++            let alpha = result.iter().find(|i| i.slot == slot && i.element == element).expect("alpha");
++            let before = images.iter().find(|i| i.slot == rgb.slot && i.element == element).unwrap();
++            let before_a = images.iter().find(|i| i.slot == slot && i.element == element).unwrap();
++            for y in 0..SIDE {
++                for x in 0..SIDE {
++                    let n = y * SIDE + x;
++                    let guarded = null || x >= width;
++                    let values = output.texels[n as usize].map(f32::from_bits);
++                    for lane in 0..4 {
++                        let want = if guarded { 0. } else { expected(n, lane) };
++                        // Half rounding is bounded by half a binary16 ULP;
++                        // float conversion must agree within one f32 ULP.
++                        let tol = if half { 0.00049 } else { 1.2e-7 };
++                        assert!((values[lane] - want).abs() <= tol,
++                            "half={half} {x},{y}/{lane}: {} != {want}", values[lane]);
++                    }
++                    if guarded {
++                        assert_eq!(rgb.texels[n as usize], before.texels[n as usize]);
++                        if x < width {
++                            assert_eq!(alpha.texels[(y*width+x) as usize], before_a.texels[(y*width+x) as usize]);
++                        }
++                    } else {
++                        for lane in 0..3 {
++                            let code = (f32::from_bits(rgb.texels[n as usize][lane]) * 1023.).round() as u32;
++                            assert_eq!(code, form.write_code(values[lane], false).unwrap());
++                        }
++                        let code = (f32::from_bits(alpha.texels[(y*width+x) as usize][0]) * 255.).round() as u32;
++                        assert_eq!(code, form.write_code(values[3], true).unwrap());
++                    }
++                }
++            }
++        }
++        let mut insufficient = p.clone();
++        insufficient.edit(|f| {
++            f.storage_formats.formats.get_mut(&crate::vk::Format::R8_UNORM).unwrap()
++                .remove(&crate::device::FormatUsage::StorageImageReadWithoutFormat);
++        });
++        assert!(compile_bitcode(&bc, EntryRef::Name("k"), &FunctionConstantValues::defaults(),
++            &insufficient, &inputs, &mut meter(), SPIRV_WORDS).is_err());
++    }
++}
 diff --git a/crates/metal2vulkan-runtime/src/texture/split_storage_gpu.rs b/crates/metal2vulkan-runtime/src/texture/split_storage_gpu.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..c569b0c0edb9f121e8c3a59238be10c73240e85b
+index 0000000000000000000000000000000000000000..f624c77b505d5771b699dd4a49c5bb6c86e32f85
 --- /dev/null
 +++ b/crates/metal2vulkan-runtime/src/texture/split_storage_gpu.rs
-@@ -0,0 +1,1331 @@
+@@ -0,0 +1,1360 @@
 +//! Hardware test of translated AIR with real split XR10 storage images.
 +//! The ordinary texture creation/dispatch refusal remains in place.
 +
@@ -4458,27 +4743,34 @@ index 0000000000000000000000000000000000000000..c569b0c0edb9f121e8c3a59238be10c7
 +
 +#[test]
 +fn translated_split_storage_gpu_readback() {
-+    split_storage_readback(true, Bind::Pooled);
++    split_storage_readback(true, Bind::Pooled, false);
 +}
 +
 +/// Same allocation, clear, layout transitions and readback, but no compute pipeline or dispatch.
 +/// A mismatch here cannot originate in AIR shader execution or a descriptor read.
 +#[test]
 +fn split_storage_clear_only_gpu_readback() {
-+    split_storage_readback(false, Bind::Pooled);
++    split_storage_readback(false, Bind::Pooled, false);
 +}
 +
 +#[test]
 +fn split_storage_dedicated_gpu_readback() {
-+    split_storage_readback(true, Bind::DedicatedTest);
++    split_storage_readback(true, Bind::DedicatedTest, false);
 +}
 +
 +#[test]
 +fn split_storage_dedicated_clear_only_gpu_readback() {
-+    split_storage_readback(false, Bind::DedicatedTest);
++    split_storage_readback(false, Bind::DedicatedTest, false);
 +}
 +
-+fn split_storage_readback(execute_shader: bool, bind: Bind) {
++/// Shader read/write of already initialized paired images. The normal
++/// runtime dispatch remains gated until render/heap support is proven.
++#[test]
++fn translated_split_storage_read_write_gpu() {
++    split_storage_readback(true, Bind::DedicatedTest, true);
++}
++
++fn split_storage_readback(execute_shader: bool, bind: Bind, read_write: bool) {
 +    use metal2vulkan::metal::format::ExtendedRange;
 +    use metal2vulkan::pipeline::{
 +        LoweringInputs, PushField, PushLoc, SlotClass, SlotRef, Stage, region_bytes,
@@ -4492,26 +4784,31 @@ index 0000000000000000000000000000000000000000..c569b0c0edb9f121e8c3a59238be10c7
 +    const N: usize = (W * H) as usize;
 +    const LOCAL: [u32; 3] = [8, 8, 1];
 +    const GRID: [u32; 3] = [40, 24, 1];
-+    let fixtures = [
++    let fixtures = if read_write {
++        [
++            ("s23_split_read_write_float", include_str!("../../../metal2vulkan-validation/fixtures/public/engine/s23_split_read_write_float.ll")),
++            ("s23_split_read_write_half", include_str!("../../../metal2vulkan-validation/fixtures/public/engine/s23_split_read_write_half.ll")),
++        ]
++    } else { [
 +        (
-+            "float",
++            "s23_split_storage_float",
 +            include_str!(
 +                "../../../metal2vulkan-validation/fixtures/public/engine/s23_split_storage_float.ll"
 +            ),
 +        ),
 +        (
-+            "half",
++            "s23_split_storage_half",
 +            include_str!(
 +                "../../../metal2vulkan-validation/fixtures/public/engine/s23_split_storage_half.ll"
 +            ),
 +        ),
-+    ];
++    ] };
 +    let libraries = fixtures.map(|(ty, source)| {
 +        // An Android app sandbox may have no LLVM executable. Stage bitcode
 +        // assembled from these same authored files with llvm-as on the host.
 +        let bc = match std::env::var_os("M2V_TEST_SPLIT_AIR_DIR") {
 +            Some(dir) => {
-+                std::fs::read(std::path::Path::new(&dir).join(format!("s23_split_storage_{ty}.bc")))
++                std::fs::read(std::path::Path::new(&dir).join(format!("{ty}.bc")))
 +                    .expect("staged authored AIR")
 +            }
 +            None => llvm_assemble_text(source).expect("assemble authored AIR"),
@@ -4537,7 +4834,11 @@ index 0000000000000000000000000000000000000000..c569b0c0edb9f121e8c3a59238be10c7
 +        for (half, library) in [false, true].into_iter().zip(&libraries) {
 +            let function = crate::FunctionDescriptor::new(library.function("k").expect("kernel"));
 +            let mut inputs = LoweringInputs::default();
-+            inputs.split_storage_writes.insert(slot);
++            if read_write {
++                inputs.split_storage_read_writes.insert(slot);
++            } else {
++                inputs.split_storage_writes.insert(slot);
++            }
 +            let budget = metal2vulkan::Budget::standard();
 +            let compiled = core
 +                .translator
@@ -4557,10 +4858,11 @@ index 0000000000000000000000000000000000000000..c569b0c0edb9f121e8c3a59238be10c7
 +                    .flat_map(|w| w.to_le_bytes())
 +                    .collect();
 +                std::fs::write(
-+                    std::path::Path::new(&dir).join(if half {
-+                        "split-half.spv"
-+                    } else {
-+                        "split-float.spv"
++                    std::path::Path::new(&dir).join(match (read_write, half) {
++                        (true, true) => "split-rw-half.spv",
++                        (true, false) => "split-rw-float.spv",
++                        (false, true) => "split-half.spv",
++                        (false, false) => "split-float.spv",
 +                    }),
 +                    spv,
 +                )
@@ -4745,12 +5047,17 @@ index 0000000000000000000000000000000000000000..c569b0c0edb9f121e8c3a59238be10c7
 +                            vk::AccessFlags::TRANSFER_WRITE,
 +                        ),
 +                    );
-+                    for im in images {
++                    for (i, im) in images.into_iter().enumerate() {
++                        let color = if read_write && i == 0 {
++                            [384./1023., 894./1023., 129./1023., 1.]
++                        } else {
++                            [1.; 4]
++                        };
 +                        v.cmd_clear_color_image(
 +                            cmd,
 +                            im,
 +                            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-+                            &vk::ClearColorValue { float32: [1.; 4] },
++                            &vk::ClearColorValue { float32: color },
 +                            &[range],
 +                        );
 +                    }
@@ -4765,7 +5072,7 @@ index 0000000000000000000000000000000000000000..c569b0c0edb9f121e8c3a59238be10c7
 +                            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
 +                            vk::ImageLayout::GENERAL,
 +                            vk::AccessFlags::TRANSFER_WRITE,
-+                            vk::AccessFlags::SHADER_WRITE,
++                            vk::AccessFlags::SHADER_WRITE | if read_write { vk::AccessFlags::SHADER_READ } else { vk::AccessFlags::empty() },
 +                        ),
 +                    );
 +                    if let Some(pipeline) = pipeline {
@@ -4887,7 +5194,12 @@ index 0000000000000000000000000000000000000000..c569b0c0edb9f121e8c3a59238be10c7
 +                            let actual =
 +                                u32::from_le_bytes(readback[at..at + 4].try_into().unwrap());
 +                            let expected = if !execute_shader || nil || x >= aw {
-+                                u32::MAX
++                                if read_write {
++                                    (3 << 30) | (384 << 20) | (894 << 10) | 129
++                                } else { u32::MAX }
++                            } else if read_write {
++                                // Input (0,1,-0.5,1) becomes (1,-0.5,0,0.25).
++                                (code(1., false) << 20) | (code(-0.5, false) << 10) | code(0., false)
 +                            } else {
 +                                (code(xf * 0.125 - 1.5, false) << 20)
 +                                    | (code(yf * 0.25 - 1., false) << 10)
@@ -4906,6 +5218,8 @@ index 0000000000000000000000000000000000000000..c569b0c0edb9f121e8c3a59238be10c7
 +                            let actual = readback[4 * N + (y * aw + x) as usize];
 +                            let expected = if !execute_shader || nil || x >= rw {
 +                                255
++                            } else if read_write {
++                                code(0.25, true) as u8
 +                            } else {
 +                                code(yf * 0.125 - 0.25, true) as u8
 +                            };
@@ -6139,3 +6453,70 @@ index 122f4eb4ab5ad16efa2fe8c806242520ea53c998..a05d8630529cc05828ede0d717796576
      #[test]
      fn every_device_holds_a_texture_over_a_buffer_in_place() {
          each_device_in_both_forms("over", |name, _, device| {
+diff --git a/crates/metal2vulkan-validation/fixtures/public/engine/s23_split_read_write_float.ll b/crates/metal2vulkan-validation/fixtures/public/engine/s23_split_read_write_float.ll
+new file mode 100644
+index 0000000000000000000000000000000000000000..0c7f4ec595fb344115bbf5d3ccce34867f10e215
+--- /dev/null
++++ b/crates/metal2vulkan-validation/fixtures/public/engine/s23_split_read_write_float.ll
+@@ -0,0 +1,21 @@
++; Authored split XR10 storage-read_write regression; no guest or Apple shader binaries.
++target datalayout = "e-p:64:64:64-i1:8:8-i8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v48:64:64-v96:128:128-v192:256:256-v256:256:256-v1024:1024:1024-n8:16:32"
++target triple = "air64_v28-apple-macosx26.0.0"
++define void @k(ptr addrspace(1) %t, <2 x i32> %gid) {
++  %rs = call ptr addrspace(2) @air.get_read_sampler()
++  %r = call { <4 x float>, i8 } @air.read_texture_2d.v4f32(ptr addrspace(1) %t, ptr addrspace(2) %rs, <2 x i32> %gid, <2 x i32> zeroinitializer, i32 0, i32 3)
++  %v = extractvalue { <4 x float>, i8 } %r, 0
++  %rot = shufflevector <4 x float> %v, <4 x float> poison, <4 x i32> <i32 3, i32 2, i32 0, i32 1>
++  %out = fmul <4 x float> %rot, <float 1.0, float 1.0, float 1.0, float 0.25>
++  call void @air.write_texture_2d.v4f32(ptr addrspace(1) %t, <2 x i32> %gid, <4 x float> %out, i32 0, i32 3)
++  ret void
++}
++declare ptr addrspace(2) @air.get_read_sampler()
++declare { <4 x float>, i8 } @air.read_texture_2d.v4f32(ptr addrspace(1), ptr addrspace(2), <2 x i32>, <2 x i32>, i32, i32)
++declare void @air.write_texture_2d.v4f32(ptr addrspace(1), <2 x i32>, <4 x float>, i32, i32)
++!air.kernel = !{!0}
++!0 = !{ptr @k, !1, !2}
++!1 = !{}
++!2 = !{!3, !4}
++!3 = !{i32 0, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.arg_type_name", !"texture2d<float, read_write>", !"air.arg_name", !"t"}
++!4 = !{i32 1, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint2", !"air.arg_name", !"gid"}
+diff --git a/crates/metal2vulkan-validation/fixtures/public/engine/s23_split_read_write_half.ll b/crates/metal2vulkan-validation/fixtures/public/engine/s23_split_read_write_half.ll
+new file mode 100644
+index 0000000000000000000000000000000000000000..f5e7b00071cce609b5e9153b8fde02590cc75dde
+--- /dev/null
++++ b/crates/metal2vulkan-validation/fixtures/public/engine/s23_split_read_write_half.ll
+@@ -0,0 +1,21 @@
++; Authored split XR10 storage-read_write regression; no guest or Apple shader binaries.
++target datalayout = "e-p:64:64:64-i1:8:8-i8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v48:64:64-v96:128:128-v192:256:256-v256:256:256-v1024:1024:1024-n8:16:32"
++target triple = "air64_v28-apple-macosx26.0.0"
++define void @k(ptr addrspace(1) %t, <2 x i32> %gid) {
++  %rs = call ptr addrspace(2) @air.get_read_sampler()
++  %r = call { <4 x half>, i8 } @air.read_texture_2d.v4f16(ptr addrspace(1) %t, ptr addrspace(2) %rs, <2 x i32> %gid, <2 x i32> zeroinitializer, i32 0, i32 3)
++  %v = extractvalue { <4 x half>, i8 } %r, 0
++  %rot = shufflevector <4 x half> %v, <4 x half> poison, <4 x i32> <i32 3, i32 2, i32 0, i32 1>
++  %out = fmul <4 x half> %rot, <half 0xH3C00, half 0xH3C00, half 0xH3C00, half 0xH3400>
++  call void @air.write_texture_2d.v4f16(ptr addrspace(1) %t, <2 x i32> %gid, <4 x half> %out, i32 0, i32 3)
++  ret void
++}
++declare ptr addrspace(2) @air.get_read_sampler()
++declare { <4 x half>, i8 } @air.read_texture_2d.v4f16(ptr addrspace(1), ptr addrspace(2), <2 x i32>, <2 x i32>, i32, i32)
++declare void @air.write_texture_2d.v4f16(ptr addrspace(1), <2 x i32>, <4 x half>, i32, i32)
++!air.kernel = !{!0}
++!0 = !{ptr @k, !1, !2}
++!1 = !{}
++!2 = !{!3, !4}
++!3 = !{i32 0, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.arg_type_name", !"texture2d<half, read_write>", !"air.arg_name", !"t"}
++!4 = !{i32 1, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint2", !"air.arg_name", !"gid"}
+diff --git a/crates/metal2vulkan/src/lower/arith/extended_range.rs b/crates/metal2vulkan/src/lower/arith/extended_range.rs
+index 3f945aaddb3fa98cffc4576b1bf26c22da25d3f3..c12c67da763dd4697dac59ba71dd94af9d2181dd 100644
+--- a/crates/metal2vulkan/src/lower/arith/extended_range.rs
++++ b/crates/metal2vulkan/src/lower/arith/extended_range.rs
+@@ -226,7 +226,7 @@ fn srgb_lanes(form: ExtendedRange) -> [bool; 4] {
+ }
+ 
+ /// [`decode`]'s value of the codes `c` ([`codes`]) of `form`.
+-fn value_of_codes(
++pub(crate) fn value_of_codes(
+     fb: &mut FunctionBuilder<'_>,
+     form: ExtendedRange,
+     c: Value,
