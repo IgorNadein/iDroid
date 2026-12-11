@@ -1367,3 +1367,72 @@ and then the actual backdrop kernel. The other slot's usage
 refusal needs its own semantic investigation. Do not blanket-
 enable RenderTarget or heap storage to get past the refusal.
 No new APK, production gate remains unchanged.
+
+### CP2: native compute dispatch of paired XR10 read_write
+
+Connected the translator's split_storage_read_writes input to the
+function-backed compute runtime. Chroma now carries a separate
+split_read_writes mask in its content key; the compiler receives
+that mask as the per-slot read_write lowering input, independently
+of split_writes. Selection requires an actual ReadWrite access,
+a storage read, a formatless slot, no unbound storage, and the
+explicit M2V_ENABLE_XR10_READ_WRITE=1 opt-in. The candidate must
+already have both storage views, a standalone Private allocation
+(no heap, named/buffer-backed or separately answered plane),
+the exact A2R10G10B10_UNORM_PACK32 and R8_UNORM physical formats,
+STORAGE usage, GENERAL homes and the format-specific storage-read
+capability of both images. All generic storage refusals remain.
+The existing pipeline specialization and command-buffer lifetime
+and serial hazard machinery are used, not a bypass. Recording
+diagnostics identify write and read_write masks separately.
+The Android application does not set the new switch.
+
+Added split_storage_native_read_write_encoder using the real
+function-backed compute pipeline, authored AIR float/half fixtures
+from the preceding step, normal texture binding and serial command
+encoder, and normal blit readback. For each numeric type the test
+initializes a paired and an ordinary RGBA32Float image, rebinds the
+same RW state ordinary/paired/ordinary/paired, runs two dependent
+read-modify-write operations per image, samples the final paired
+texture and copies both RGB and ordinary results to Shared buffers.
+It compares 512 exact packed RGB words, 512 alpha samples, decoded
+RGB and the ordinary float4 results with an independent CPU
+reference (including half rounding). The oversized grid is
+35x17, local 8x8, and sampled read covers the full 32x16 extent.
+Four paired launches are counted per type; the resources are
+released before completion, then texture and descriptor gauges
+must retire to zero. With RW disabled the test requires the
+existing StorageElement refusal. With RW enabled it also requires
+the precompiled ordinary function's TwoPlaneUse refusal.
+
+On S23 Ultra/Adreno 740, Termux UID, validation enabled with
+synchronization validation requested, no TU_DEBUG:
+- v1 opt-in off: both numeric types retained refusal on 26.0.6.
+- v1 enabled: 4/4 complete runs on 26.0.6, 3/3 on 26.3.2;
+  each ran both numeric types, 14 actual dispatches.
+- v2 uses Device::new_texture with the existing Private allocation
+  opt-in enabled, instead of only the internal helper. On both
+  drivers the native read_write case passed, as did the previous
+  native write case, four Shared placement cases (0/17/17/34
+  tracked copies), and two ordered-render regressions: 8/8 each.
+  No reported validation errors in these runs.
+- ARM64 test build and non-test cargo check successful. Patch
+  replay matches all working-tree blobs.
+
+Device logs: split-storage/turnip2632-test/native-rw-v1-* and
+native-rw-v2-*. These successful runs do not establish that the
+previous intermittent RGB corruption has been resolved. ADB was
+not connected at the final check; no new app-UID qualification,
+APK build/install or guest-data change.
+
+The actual test3 backdrop kernel still needs renderable storage
+and heap-backed allocation. Existing usage_taken correctly
+interprets BlockWritesOnly as ShaderWrite, so the real descriptor
+ShaderRead|RenderTarget|BlockWritesOnly must qualify both render
+attachments and paired storage rather than be rewritten to a
+different guest usage. Next qualify GENERAL-home RGB and alpha
+rendering, including local reads/feedback and render-to-compute
+and compute-to-render visibility. Then ensure the heap size/alignment
+query uses the identical paired plans as allocation (both physical
+memory requirement ranges), qualify aliasing and re-use, and test
+the real guest shader. Do not blanket-enable these cases.

@@ -287,3 +287,21 @@ covers the entire RGB and alpha code domains. Intermittent RGB
 corruption remains on both tested Turnip versions, as documented
 in the roadmap. This is not a qualification of render-target,
 heap or live guest read_write.
+
+### Native read_write specialization
+
+The experimental runtime dispatch switch is
+M2V_ENABLE_XR10_READ_WRITE=1. It is not enabled by the Android
+application. With M2V_ENABLE_XR10_PRIVATE_STORAGE=1, this regression
+also exercises the public standalone Private allocation API:
+
+    ./runtime-test split_storage_native_read_write_encoder --nocapture --test-threads=1
+
+Stage the two read_write fixtures and the existing float initializer
+and fpv_swizzled_reads bitcode as for the other native tests.
+Require actual float and half cases, two serial read/modify/write
+operations, exact RGB, alpha and ordinary-image comparisons, and
+zero retired resource gauges. Without the RW switch the test instead
+requires the storage refusal. The precompiled ordinary variant must
+remain refused even when the switch is set. This test does not
+qualify Shared read_write, render-target or heap read_write.
