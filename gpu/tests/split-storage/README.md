@@ -305,3 +305,21 @@ zero retired resource gauges. Without the RW switch the test instead
 requires the storage refusal. The precompiled ordinary variant must
 remain refused even when the switch is set. This test does not
 qualify Shared read_write, render-target or heap read_write.
+
+### Renderable Private read_write
+
+With M2V_ENABLE_XR10_READ_WRITE=1 and
+M2V_ENABLE_XR10_RENDER_STORAGE=1, run:
+
+    ./runtime-test split_storage_render_read_write_transitions --nocapture --test-threads=1
+
+Stage the existing read_write float/half and fpv_swizzled_reads
+fixtures plus rt6_samples.bc and exf_fetch_blend.bc (assembled
+from the public engine AIR). Require four actual cases with
+five snapshots each, both guest BlockWritesOnly and explicit
+ShaderWrite usages, no validation errors and resource retirement.
+With the render allocation gate off the public path remains
+ordinary and the test uses its internal paired allocation.
+This regression qualifies dynamic ordered local reads and
+standalone optimal images only, not heap aliasing or the
+legacy sampled attachment-feedback path.

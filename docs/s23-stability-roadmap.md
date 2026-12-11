@@ -1436,3 +1436,74 @@ and compute-to-render visibility. Then ensure the heap size/alignment
 query uses the identical paired plans as allocation (both physical
 memory requirement ranges), qualify aliasing and re-use, and test
 the real guest shader. Do not blanket-enable these cases.
+
+### CP2: renderable standalone XR10 storage and ordered fetch
+
+Added an independent experimental M2V_ENABLE_XR10_RENDER_STORAGE=1
+allocation gate to Device::new_texture for standalone indexed
+Private RGB10A82PXR10. The two exact eligible usages are
+ShaderRead|RenderTarget|BlockWritesOnly (the live backdrop
+descriptor) and ShaderRead|RenderTarget|ShaderWrite. Preserve
+the original Metal descriptor; usage_taken supplies ShaderWrite
+for BlockWritesOnly as before. Both physical optimal image plans
+must support the complete usage, STORAGE, SAMPLED, COLOR_ATTACHMENT,
+INPUT_ATTACHMENT, and formatless read/write. Require dynamic local
+read and ordered color. Keep both physical home layouts GENERAL.
+The renderable pair can execute the already qualified static
+ReadWrite compute variant under its independent opt-in. The
+existing local-read render pass and hazard/lifetime logic are
+used, not a new copy or layout workaround. Legacy sampled
+framebuffer fetch requiring an alpha plane permanently at home
+in the feedback layout remains refused; this is not universal
+attachment feedback support. Heap, Shared render-storage, views,
+unknown usage and RenderTarget-only resources are not newly
+qualified. The Android app sets neither new opt-in.
+
+Added split_storage_render_read_write_transitions. It queries both
+physical plans at the actual logged 1216x2560 backdrop extent
+without allocating or dispatching at that extent. On 8x8 images
+it tests clear/store -> read-modify-write -> LOAD/store ->
+two ordered framebuffer-fetch draws -> read-modify-write, all
+in one normal command buffer with sampled and raw RGB snapshots
+after each phase. Real authored AIR RW shaders and the existing
+public framebuffer-fetch fixtures run through the native encoders.
+The raw RGB/alpha-code checks are exact at clear, compute and
+load/store stages; allow two codes of render rounding after the
+two ordered draws, and independently compare compute results
+against the observed preceding snapshot. Verify the input-slot
+mask 0b11, no legacy fetched/planes_fetched entries, GENERAL homes,
+actual attachment/storage usage, seven paired dispatches per
+case and zero retired texture/descriptor gauges.
+
+S23 Ultra/Adreno 740 (Termux UID, validation enabled with
+synchronization validation requested; no TU_DEBUG):
+- v1: actual BlockWritesOnly usage, float and half; 4/4 runs
+  on 26.0.6 and 3/3 on 26.3.2.
+- v2: both eligible usages, both numeric types (four complete
+  cases per invocation, 1280 checked texel snapshots). Public
+  allocation with the gate on and internal test allocation with
+  the gate off passed on both drivers. Public allocation remains
+  ordinary with the gate off, and unqualified usages remain
+  ordinary or refused even when enabled. Guest-sized plan
+  query passed on both drivers.
+- Regression with all opt-ins on: old driver 8/8 (native RW
+  and write, four Shared cases, two ordered-render cases).
+  New driver 6/8: the native write test read all-zero ordinary
+  RGBA32Float at 0,0 instead of its expected initializer, and
+  mixed RGB-copied surface failed the alias-write sample (-.7529412
+  vs -.2509804). Both failures passed on isolated repeat with
+  render-storage off and on. Do not attribute the ordinary
+  RGBA failure to UBWC or the new option without further proof.
+  No reported validation errors in these logs. The new driver
+  remains unqualified for a production update.
+- Android test build and non-test cargo check passed; patch
+  replay identical.
+
+Logs: split-storage/turnip2632-test/render-rw-v1-* and
+render-rw-v2-*. No APK update or guest modification; ADB
+not connected at the final check. The next required gate is
+heap allocation: matching memory requirements for both
+physical plans, disjoint ranges, placement and alias transitions.
+Then validate actual guest shaders, including the independent
+RenderTarget-only storage refusal. The ordered local-read proof
+does not qualify legacy sampled framebuffer fetch.
